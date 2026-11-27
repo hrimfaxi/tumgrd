@@ -7,7 +7,7 @@ SOCKET_PATH=""
 usage() {
   cat <<'EOF'
   Usage:
-  tumgr register -uid <uid> -server-host <host> -server-port <port> -client-port <port> -psk <psk> [-memlimit <n>] [-description <text>] [-ip-check-url <url>] [-ip-version <ipv4|ipv6>] [-lifetime <sec>] [-socket <path>]
+  tumgr register -uid <uid> -server-host <host> -server-port <port> -client-port <port> -psk <psk> [-memlimit <n>] [-description <text>] [-client-comment <text>] [-ip-check-url <url>] [-ip-version <ipv4|ipv6>] [-lifetime <sec>] [-socket <path>]
   tumgr deregister -uid <uid> -server-host <host> -server-port <port> -ip-version <ipv4|ipv6> [-socket <path>]
   tumgr refresh    -uid <uid> -server-host <host> -server-port <port> -ip-version <ipv4|ipv6> [-force] [-socket <path>]
   tumgr refresh -all [-force] [-socket <path>]
