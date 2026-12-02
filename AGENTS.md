@@ -18,7 +18,7 @@ mkdir build && cd build && cmake .. && make
 
 三个入口脚本都是 `build.sh <arch>` 的薄封装，产物在 `build/tumgrd`。SDK 路径不写死：首次运行时自动使用 `$HOME/temp/openwrt-sdk-*` 下唯一匹配该架构的 SDK，有多个候选则用 `gum` 选择，结果缓存到 `.sdk-<arch>.conf`（已 gitignore）。`./openwrt-aarch64.sh select` 可重新选择，`OPENWRT_SDK=/path` 可临时指定，`SDK_ROOT` 可改候选目录。工具链定义见唯一的 `openwrt.cmake`（接受 `-DOPENWRT_SDK_PATH` 和 `-DARCH`）。
 
-项目没有测试套件、没有 CI、没有 `make test`。验证方式为手动：在 OpenWrt 设备或支持 ubus 的环境中运行 `tumgrd`。
+主机侧测试走 CTest：`./tests/run.sh` 一条命令完成配置+构建+运行，等价于 `cmake -S tests -B build-tests && cmake --build build-tests && (cd build-tests && ctest --output-on-failure)`。`./tests/run.sh -R reconcile` 只跑匹配的用例，`./tests/run.sh -N` 列出用例，`CC=clang ./tests/run.sh` 换编译器。`tests/` 是独立的 CMake 工程（顶层工程是交叉编译用的，测试必须用主机编译器）。不需要 ubus 或 OpenWrt，只要求本机有 `cc` 和 sqlite3 开发包；`tests/stub/libubus.h` 提供空壳类型让 `db.c`/`reconcile.c`/`runner.c` 能在开发机上编译。6 个用例：`db`（增删改查与轮换守卫）、`helper`（`is_safe_id` 放行 IPv6 冒号、拒绝控制字符）、`ipcheck`（URL 语法）、`ipresponse`（响应体里的地址判定）、`reconcile`（轮换状态机、失败恢复、一轮内共用探测；测试内起假的 IP 检测 HTTP 服务，PATH 里放假 `tuctl_client`/`ktuctl`）、`tumgr_status`（用假 ubus/jsonfilter 跑 `tumgr status`，覆盖列错位回退；缺 python3 时以 77 跳过）。`ubus_if.c` 依赖 ubus 运行时，不能用这种方式测试。没有 CI。
 
 ## 代码格式化与检查
 
