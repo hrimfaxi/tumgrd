@@ -330,6 +330,42 @@ cmd_refresh() {
   ubus_call refresh "$payload"
 }
 
+column_file() {
+  printf '%s/%02d' "$col_dir" "$1"
+}
+
+# 每列应当"一行一个节点"。不等长说明字段缺失（旧版 tumgrd）或值里含换行
+# （旧版本允许把带换行的 server_host 写进库）。
+columns_aligned() {
+  i=1
+  while [ "$i" -le 12 ]; do
+    [ "$(wc -l <"$(column_file "$i")")" -eq "$count" ] || return 1
+    i=$((i + 1))
+  done
+  return 0
+}
+
+# 回退路径：逐节点取值，字段边界还在，取到就删掉换行再写成一列
+reload_columns_per_node() {
+  i=0
+  for f in $fields; do
+    i=$((i + 1))
+    : >"$(column_file "$i")"
+  done
+
+  j=0
+  while [ "$j" -lt "$count" ]; do
+    i=0
+    for f in $fields; do
+      i=$((i + 1))
+      v="$(printf '%s\n' "$json" | jsonfilter -e "@.nodes[$j].$f")"
+      v="$(printf '%s' "$v" | tr -d '\n\r')"
+      printf '%s\n' "$v" >>"$(column_file "$i")"
+    done
+    j=$((j + 1))
+  done
+}
+
 cmd_status() {
   json_output="false"
 
@@ -371,98 +407,82 @@ cmd_status() {
     C_RED=$(printf '\033[31m')
     C_RESET=$(printf '\033[0m')
   fi
-  rows_file="$(mktemp)" || err "failed to create a temp file"
-  trap 'rm -f "$rows_file"' EXIT
+
+  # 每列只调一次 jsonfilter（以前是每节点每字段各调一次：12 个节点 = 144 次）
+  col_dir="$(mktemp -d)" || err "failed to create a temp dir"
+  trap 'rm -rf "$col_dir"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
 
-  count=$(echo "$json" | jsonfilter -e '@.nodes[@.uid]' | wc -l)
+  # 顺序必须与下面的表头一致；这些字段 tumgrd 总是会输出（缺省 0 或空串）
+  fields="uid server_host server_port client_port memlimit ip_version current_ip xor lifetime rotation_state last_updated node_status"
 
   i=0
-  while [ "$i" -lt "$count" ]; do
-    uid=$(echo "$json" | jsonfilter -e "@.nodes[$i].uid")
-    host=$(echo "$json" | jsonfilter -e "@.nodes[$i].server_host")
-    sport=$(echo "$json" | jsonfilter -e "@.nodes[$i].server_port")
-    cport=$(echo "$json" | jsonfilter -e "@.nodes[$i].client_port")
-    mem=$(echo "$json" | jsonfilter -e "@.nodes[$i].memlimit")
-    ver=$(echo "$json" | jsonfilter -e "@.nodes[$i].ip_version")
-    ip=$(echo "$json" | jsonfilter -e "@.nodes[$i].current_ip")
-    updated=$(echo "$json" | jsonfilter -e "@.nodes[$i].last_updated")
-    raw_status=$(echo "$json" | jsonfilter -e "@.nodes[$i].node_status")
-    xor_val=$(echo "$json" | jsonfilter -e "@.nodes[$i].xor")
-    lt=$(echo "$json" | jsonfilter -e "@.nodes[$i].lifetime")
-    rot=$(echo "$json" | jsonfilter -e "@.nodes[$i].rotation_state")
-
-    [ -n "$mem" ] || mem=0
-    [ -n "$ver" ] || ver="-"
-    [ -n "$ip" ] || ip="-"
-
-    # server_host is the only free-text field the daemon stores unvalidated
-    case "$host" in
-    *[[:cntrl:]]*) host=$(printf '%s' "$host" | tr -d '[:cntrl:]') ;;
-    esac
-
-    if [ -n "$updated" ]; then
-      updated_fmt=$(date -d "@$updated" "+%Y-%m-%d %H:%M:%S" 2>/dev/null)
-      [ -n "$updated_fmt" ] && updated="$updated_fmt"
-    else
-      updated="-"
-    fi
-
-    status="$raw_status"
-    case "$status" in
-    "" | -) status="-" ;;
-    esac
-
-    if [ -n "$xor_val" ]; then
-      xor_display="yes"
-    else
-      xor_display="no"
-    fi
-
-    if [ -n "$lt" ] && [ "$lt" != "0" ]; then
-      lt_display="${lt}s"
-    else
-      lt_display="-"
-    fi
-
-    case "$rot" in
-    1) rot_display="pending-remote" ;;
-    2) rot_display="pending-local" ;;
-    *) rot_display="-" ;;
-    esac
-
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-      "$uid" "$host" "$sport" "$cport" "$mem" "$ver" "$ip" "$xor_display" "$lt_display" \
-      "$rot_display" "$updated" "$status"
-
+  for f in $fields; do
     i=$((i + 1))
-  done >"$rows_file"
+    printf '%s\n' "$json" | jsonfilter -e "@.nodes[*].$f" >"$col_dir/$(printf '%02d' "$i")"
+  done
 
-  LC_ALL=C C_GREEN="$C_GREEN" C_RED="$C_RED" C_RESET="$C_RESET" awk -F '\t' \
+  count=$(wc -l <"$col_dir/01")
+
+  # 列对不齐时退回逐节点取值：一个内嵌换行的主机名不该让整张表都看不到
+  columns_aligned || reload_columns_per_node
+
+  LC_ALL=C awk -v dir="$col_dir" \
     -v hdr="UID SERVER S-PORT C-PORT MEMLIMIT VER IP XOR LIFETIME ROTATION UPDATED STATUS" \
-    -v caps="32 44 0 0 0 0 46 0 0 0 0 0" '
+    -v caps="32 44 0 0 0 0 46 0 0 0 0 0" \
+    -v green="$C_GREEN" -v red="$C_RED" -v reset="$C_RESET" '
     BEGIN {
       nc = split(hdr, H, " ")
       split(caps, CAP, " ")
+
+      rows = 0
+      for (c = 1; c <= nc; c++) {
+        f = sprintf("%s/%02d", dir, c)
+        n = 0
+        while ((getline v < f) > 0) V[c, ++n] = v
+        close(f)
+        if (n > rows) rows = n
+      }
+
+      # 显示转换：空值补默认值，时间戳格式化成可读时间（以前是每行调一次 date）
+      for (r = 1; r <= rows; r++) {
+        F[1] = V[1, r]
+        F[2] = V[2, r]
+        gsub(/[[:cntrl:]]/, "", F[2])
+        F[3] = V[3, r]
+        F[4] = V[4, r]
+        F[5] = V[5, r]; if (F[5] == "") F[5] = 0
+        F[6] = V[6, r]; if (F[6] == "") F[6] = "-"
+        F[7] = V[7, r]; if (F[7] == "") F[7] = "-"
+        F[8] = (V[8, r] != "") ? "yes" : "no"
+        F[9] = V[9, r]
+        if (F[9] == "" || F[9] == "0") F[9] = "-"
+        else F[9] = F[9] "s"
+        if (V[10, r] == "1") F[10] = "pending-remote"
+        else if (V[10, r] == "2") F[10] = "pending-local"
+        else F[10] = "-"
+        F[11] = (V[11, r] != "") ? strftime("%Y-%m-%d %H:%M:%S", V[11, r] + 0) : "-"
+        F[12] = V[12, r]; if (F[12] == "") F[12] = "-"
+        for (c = 1; c <= nc; c++) R[r, c] = F[c]
+      }
+
       for (c = 1; c <= nc; c++) w[c] = length(H[c])
-    }
-    {
-      rows[++nr] = $0
-      for (c = 1; c <= nc; c++) if (length($c) > w[c]) w[c] = length($c)
-    }
-    END {
-      # 0 means no bound: only the columns that can hold arbitrarily long
-      # daemon-side text are capped, so nothing else is ever truncated
+      for (r = 1; r <= rows; r++)
+        for (c = 1; c <= nc; c++)
+          if (length(R[r, c]) > w[c]) w[c] = length(R[r, c])
+
+      # 0 表示不封顶：只有可能装任意长 daemon 文本的列才设上限
       for (c = 1; c <= nc; c++) if (CAP[c] > 0 && w[c] > CAP[c]) w[c] = CAP[c]
       for (c = 1; c <= nc; c++) {
         dash[c] = ""
         for (k = 0; k < w[c]; k++) dash[c] = dash[c] "-"
       }
+
       emit(H, 0)
       emit(dash, 0)
-      for (r = 1; r <= nr; r++) {
-        split(rows[r], F, "\t")
+      for (r = 1; r <= rows; r++) {
+        for (c = 1; c <= nc; c++) F[c] = R[r, c]
         emit(F, 1)
       }
     }
@@ -477,14 +497,14 @@ cmd_status() {
       for (c = 1; c <= nc; c++) {
         v = (c == nc) ? F[c] : pad(F[c], c)
         if (colored && c == nc) {
-          if (F[c] == "active") v = ENVIRON["C_GREEN"] v ENVIRON["C_RESET"]
-          else if (F[c] != "-" && F[c] != "") v = ENVIRON["C_RED"] v ENVIRON["C_RESET"]
+          if (F[c] == "active") v = green v reset
+          else if (F[c] != "-" && F[c] != "") v = red v reset
         }
         out = (c == 1) ? v : out " " v
       }
       print out
     }
-  ' "$rows_file"
+  '
 }
 
 cmd_dump() {

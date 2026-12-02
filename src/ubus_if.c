@@ -92,9 +92,7 @@ static void add_node_brief(struct blob_buf *b, const struct tumgrd_node *n) {
   if (n->ip_check_url[0] != '\0') {
     blobmsg_add_string(b, "ip_check_url", n->ip_check_url);
   }
-  if (n->ip_version[0] != '\0') {
-    blobmsg_add_string(b, "ip_version", n->ip_version);
-  }
+  blobmsg_add_string(b, "ip_version", n->ip_version);
   if (n->current_ip[0] != '\0') {
     blobmsg_add_string(b, "current_ip", n->current_ip);
   } else {
@@ -109,24 +107,17 @@ static void add_node_brief(struct blob_buf *b, const struct tumgrd_node *n) {
   blobmsg_add_u64(b, "created_at", (uint64_t) n->created_at);
   blobmsg_add_u64(b, "last_updated", (uint64_t) n->last_updated);
 
-  if (n->has_memlimit) {
-    blobmsg_add_u32(b, "memlimit", (uint32_t) n->memlimit);
-  }
-
-  if (n->xor_key[0]) {
-    blobmsg_add_string(b, "xor", n->xor_key);
-  }
+  blobmsg_add_u32(b, "memlimit", n->has_memlimit ? (uint32_t) n->memlimit : 0);
+  blobmsg_add_string(b, "xor", n->xor_key);
 
   blobmsg_add_u64(b, "lifetime", (uint64_t) n->lifetime);
   if (n->lifetime > 0 && n->last_applied_at > 1 && n->last_applied_at <= INT64_MAX - n->lifetime) {
     blobmsg_add_u64(b, "expires_at", (uint64_t) (n->last_applied_at + n->lifetime));
   }
 
-  if (n->rotation_state != TUMGRD_ROTATION_NONE) {
-    blobmsg_add_u32(b, "rotation_state", (uint32_t) n->rotation_state);
-    if (n->xor_key_pending[0]) {
-      blobmsg_add_string(b, "xor_key_pending", n->xor_key_pending);
-    }
+  blobmsg_add_u32(b, "rotation_state", (uint32_t) n->rotation_state);
+  if (n->rotation_state != TUMGRD_ROTATION_NONE && n->xor_key_pending[0]) {
+    blobmsg_add_string(b, "xor_key_pending", n->xor_key_pending);
   }
 }
 
