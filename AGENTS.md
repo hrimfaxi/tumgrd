@@ -99,7 +99,6 @@ err_cleanup:
 
 ## 其他文件
 
-- `to_llm.sh` — 导出所有 `src/*.[ch]` 文件内容，用于 LLM 上下文输入
 - `docs/` — 详细文档（api、contributing、deployment、development-setup、quick-start、troubleshooting、user-guide）
 - `contrib/etc/init.d/tumgrd` — procd init 脚本
 - `contrib/etc/config/tumgrd` — UCI 默认配置

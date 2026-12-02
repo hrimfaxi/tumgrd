@@ -19,3 +19,10 @@ compile_commands.json
 .cache
 .sdk-*.conf
 build-tests/
+
+# 本机 agent 工具目录（含 node_modules），不入库
+.mimocode/
+
+# 本机部署/导出脚本，不入库
+/to_lier
+/to_llm.sh
