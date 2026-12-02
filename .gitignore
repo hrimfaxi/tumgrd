@@ -8,8 +8,14 @@ CMakeCache.txt
 CMakeFiles
 cmake_install.cmake
 *.o
+build/
+/Makefile
+/tumgrd
+session-*.md
 
 *.rej
 compile_commands.json
 
 .cache
+.sdk-*.conf
+build-tests/
