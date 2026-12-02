@@ -353,7 +353,7 @@ static int handle_register(struct ubus_context *ctx, struct ubus_object *obj, st
    * register 后立刻应用配置。
    * 失败时仍保留 DB 中的 desired state，方便后续自愈。
    */
-  err = tumgrd_reconcile_one(&tctx->db, &tctx->cfg, &node, true);
+  err = tumgrd_reconcile_one(&tctx->db, &tctx->cfg, &node, true, NULL);
 
   /* 无论 reconcile 成败，重新从 DB 读取最新状态（失败时 reconcile 会写 ERROR） */
   {
@@ -530,7 +530,7 @@ static int handle_refresh(struct ubus_context *ctx, struct ubus_object *obj, str
       return UBUS_STATUS_UNKNOWN_ERROR;
     }
 
-    err = tumgrd_reconcile_one(&tctx->db, &tctx->cfg, &node, is_force);
+    err = tumgrd_reconcile_one(&tctx->db, &tctx->cfg, &node, is_force, NULL);
 
     /* Re-fetch from DB: reconcile may have updated current_ip/status/rotation */
     {

@@ -32,7 +32,46 @@ static int mark_runtime(struct tumgrd_db *db, const struct tumgrd_node *node, co
                                   ts);
 }
 
-int tumgrd_reconcile_one(struct tumgrd_db *db, const struct tumgrd_config *cfg, struct tumgrd_node *node, bool force) {
+/* 一轮 reconcile 内共用的公网地址：默认 URL 的节点只探测一次。自动模式（ip_version
+ * 为空）单独占一槽 —— 它可能取到 v6 地址，不能和显式 ipv4 的节点共用，否则先跑的
+ * 自动节点会把 v6 地址塞给后面的 v4 节点。自定义 ip_check_url 的节点各自探测。 */
+struct round_ip {
+  char ip[3][64];
+  int  state[3]; /* 0 = 还没探测过，1 = 有结果，-1 = 探测失败 */
+};
+
+static int detect_ip_for_node(struct round_ip *round, const struct tumgrd_node *node, char *out, size_t out_len) {
+  const char *url = pick_ip_check_url(node);
+  int         slot;
+  int         rc;
+
+  if (node->ip_version[0] == '\0') {
+    slot = 0; /* 自动 */
+  } else if (streqcase(node->ip_version, "ipv6")) {
+    slot = 1;
+  } else {
+    slot = 2; /* ipv4 */
+  }
+
+  if (!round || (node->ip_check_url[0] != '\0' && !streq(node->ip_check_url, TUMGRD_DEFAULT_IP_CHECK_URL))) {
+    return detect_public_ip(url, node->ip_version, out, out_len);
+  }
+
+  if (round->state[slot] == 0) {
+    rc                 = detect_public_ip(url, node->ip_version, round->ip[slot], sizeof(round->ip[slot]));
+    round->state[slot] = (rc == 0) ? 1 : -1;
+  }
+
+  if (round->state[slot] < 0) {
+    return -1;
+  }
+
+  copy_string(out, out_len, round->ip[slot]);
+  return 0;
+}
+
+int tumgrd_reconcile_one(struct tumgrd_db *db, const struct tumgrd_config *cfg, struct tumgrd_node *node, bool force,
+                         struct round_ip *round) {
   char    detected_ip[64]  = {0};
   char    new_xor_key[129] = {0};
   int64_t now;
@@ -153,8 +192,7 @@ int tumgrd_reconcile_one(struct tumgrd_db *db, const struct tumgrd_config *cfg, 
            node->uid, node->server_host, node->server_port, node->client_port, force ? 1 : 0, node->current_ip,
            node->ip_version, expired ? 1 : 0, node->rotation_state);
 
-  try2(detect_public_ip(pick_ip_check_url(node), node->ip_version, detected_ip, sizeof(detected_ip)),
-       "[reconcile] detect ip failed uid=%s", node->uid);
+  try2(detect_ip_for_node(round, node, detected_ip, sizeof(detected_ip)), "[reconcile] detect ip failed uid=%s", node->uid);
 
   ip_changed = !streqcase(node->current_ip, detected_ip);
   was_error  = streq(node->status, TUMGRD_STATUS_ERROR) || streq(node->status, TUMGRD_STATUS_SYNCING);
@@ -237,6 +275,7 @@ err_cleanup:
 }
 
 int tumgrd_reconcile_all(struct tumgrd_db *db, const struct tumgrd_config *cfg, bool force) {
+  struct round_ip     round = {0};
   struct tumgrd_node *nodes = NULL;
   size_t              count = 0;
   size_t              i;
@@ -251,7 +290,7 @@ int tumgrd_reconcile_all(struct tumgrd_db *db, const struct tumgrd_config *cfg, 
   log_info("[reconcile] establishing tuctl: reconcile_all count=%zu force=%d", count, force ? 1 : 0);
 
   for (i = 0; i < count; i++) {
-    if (tumgrd_reconcile_one(db, cfg, &nodes[i], force)) {
+    if (tumgrd_reconcile_one(db, cfg, &nodes[i], force, &round)) {
       failed++;
     }
   }
