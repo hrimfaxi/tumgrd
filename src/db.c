@@ -568,153 +568,170 @@ void tumgrd_db_free_nodes(struct tumgrd_node *nodes) {
   free(nodes);
 }
 
+/* 绑定节点主键的 4 列。7 个 UPDATE 函数共用，避免各处自己绑、绑错位置。 */
+static int bind_node_key(sqlite3 *conn, sqlite3_stmt *stmt, int idx, const char *server_host, int server_port, const char *uid,
+                         const char *ip_version) {
+  int rc;
+
+  rc = bind_required_text(stmt, idx, server_host);
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_bind_int(stmt, idx + 1, server_port);
+  }
+  if (rc == SQLITE_OK) {
+    rc = bind_required_text(stmt, idx + 2, uid);
+  }
+  if (rc == SQLITE_OK) {
+    rc = bind_required_text(stmt, idx + 3, ip_version);
+  }
+  if (rc != SQLITE_OK) {
+    sqlite_log_error(conn, "bind(node_key)", rc);
+    return -1;
+  }
+
+  return 0;
+}
+
+/* 执行语句并要求恰好影响 1 行：节点不存在、或状态机守卫不满足，都算失败 */
+static int step_one_row(sqlite3 *conn, sqlite3_stmt *stmt, const char *what, const char *server_host, int server_port,
+                        const char *uid) {
+  int rc = sqlite3_step(stmt);
+
+  if (rc != SQLITE_DONE) {
+    sqlite_log_error(conn, what, rc);
+    return -1;
+  }
+  if (sqlite3_changes(conn) != 1) {
+    log_error("[db] %s affected %d rows (expected 1): host=%s port=%d uid=%s", what, sqlite3_changes(conn), server_host,
+              server_port, uid);
+    return -1;
+  }
+
+  return 0;
+}
+
 int tumgrd_db_update_runtime(struct tumgrd_db *db, const char *server_host, int server_port, const char *uid,
                              const char *ip_version, const char *current_ip, const char *status, int64_t last_updated) {
-  sqlite3_stmt      *stmt = NULL;
-  int                err  = -1;
-  static const char *sql  = "UPDATE nodes"
-                            " SET current_ip = ?, status = ?, last_updated = ?"
-                            " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?;";
+  static const char *sql = "UPDATE nodes"
+                           " SET current_ip = ?, status = ?, last_updated = ?"
+                           " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?;";
+
+  sqlite3_stmt *stmt = NULL;
+  sqlite3      *conn = NULL;
+  int           err  = -1;
 
   if (!db || !db->conn || !server_host || !uid || !ip_version || !status) {
     goto err_cleanup;
   }
-
-  sqlite3 *conn = db->conn;
+  conn = db->conn;
 
   SQLITE_TRY(sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL), conn, "prepare(update_runtime)");
   SQLITE_TRY(bind_text_or_null(stmt, 1, nonempty_or_null(current_ip)), conn, "bind(current_ip)");
   SQLITE_TRY(bind_required_text(stmt, 2, status), conn, "bind(status)");
   SQLITE_TRY(sqlite3_bind_int64(stmt, 3, last_updated), conn, "bind(last_updated)");
-  SQLITE_TRY(bind_required_text(stmt, 4, server_host), conn, "bind(server_host)");
-  SQLITE_TRY(sqlite3_bind_int(stmt, 5, server_port), conn, "bind(server_port)");
-  SQLITE_TRY(bind_required_text(stmt, 6, uid), conn, "bind(uid)");
-  SQLITE_TRY(bind_required_text(stmt, 7, ip_version), conn, "bind(ip_version)");
+  try2(bind_node_key(conn, stmt, 4, server_host, server_port, uid, ip_version));
   SQLITE_TRY_STEP_DONE(sqlite3_step(stmt), conn, "step(update_runtime)");
 
   err = 0;
 
+  /* 完全没命中不视为失败：reconcile 过程中节点可能刚好被 deregister 掉 */
   if (sqlite3_changes(conn) == 0) {
     log_warn("[db] update_runtime affected 0 rows: host=%s port=%d uid=%s ip_version=%s", server_host, server_port, uid,
              ip_version);
   }
 
 err_cleanup:
-  if (stmt)
+  if (stmt) {
     sqlite3_finalize(stmt);
+  }
   return err;
 }
 
 int tumgrd_db_update_applied(struct tumgrd_db *db, const char *server_host, int server_port, const char *uid,
                              const char *ip_version, int64_t last_applied_at) {
-  sqlite3_stmt      *stmt = NULL;
-  int                err  = -1;
-  static const char *sql  = "UPDATE nodes"
-                            " SET last_applied_at = ?"
-                            " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?;";
+  static const char *sql = "UPDATE nodes"
+                           " SET last_applied_at = ?"
+                           " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?;";
+
+  sqlite3_stmt *stmt = NULL;
+  sqlite3      *conn = NULL;
+  int           err  = -1;
 
   if (!db || !db->conn || !server_host || !uid || !ip_version) {
     goto err_cleanup;
   }
-
-  sqlite3 *conn = db->conn;
+  conn = db->conn;
 
   SQLITE_TRY(sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL), conn, "prepare(update_applied)");
   SQLITE_TRY(sqlite3_bind_int64(stmt, 1, last_applied_at), conn, "bind(last_applied_at)");
-  SQLITE_TRY(bind_required_text(stmt, 2, server_host), conn, "bind(server_host)");
-  SQLITE_TRY(sqlite3_bind_int(stmt, 3, server_port), conn, "bind(server_port)");
-  SQLITE_TRY(bind_required_text(stmt, 4, uid), conn, "bind(uid)");
-  SQLITE_TRY(bind_required_text(stmt, 5, ip_version), conn, "bind(ip_version)");
-  SQLITE_TRY_STEP_DONE(sqlite3_step(stmt), conn, "step(update_applied)");
-
-  if (sqlite3_changes(conn) != 1) {
-    log_error("[db] update_applied affected %d rows (expected 1): host=%s port=%d uid=%s", sqlite3_changes(conn), server_host,
-              server_port, uid);
-    err = -1;
-    goto err_cleanup;
-  }
+  try2(bind_node_key(conn, stmt, 2, server_host, server_port, uid, ip_version));
+  try2(step_one_row(conn, stmt, "update_applied", server_host, server_port, uid));
   err = 0;
 
 err_cleanup:
-  if (stmt)
+  if (stmt) {
     sqlite3_finalize(stmt);
+  }
   return err;
 }
 
 int tumgrd_db_begin_rotation(struct tumgrd_db *db, const char *server_host, int server_port, const char *uid,
                              const char *ip_version, const char *new_xor_key, int rotation_state, int64_t now) {
-  sqlite3_stmt      *stmt = NULL;
-  int                err  = -1;
-  static const char *sql  = "UPDATE nodes"
-                            " SET xor_key = ?, xor_key_pending = ?, rotation_state = ?, last_updated = ?"
-                            " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?"
-                            " AND rotation_state = 0;";
+  static const char *sql = "UPDATE nodes"
+                           " SET xor_key = ?, xor_key_pending = ?, rotation_state = ?, last_updated = ?"
+                           " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?"
+                           " AND rotation_state = 0;";
+
+  sqlite3_stmt *stmt = NULL;
+  sqlite3      *conn = NULL;
+  int           err  = -1;
 
   if (!db || !db->conn || !server_host || !uid || !ip_version || !new_xor_key) {
     goto err_cleanup;
   }
-
-  sqlite3 *conn = db->conn;
+  conn = db->conn;
 
   SQLITE_TRY(sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL), conn, "prepare(begin_rotation)");
   SQLITE_TRY(bind_required_text(stmt, 1, new_xor_key), conn, "bind(xor_key)");
   SQLITE_TRY(bind_required_text(stmt, 2, new_xor_key), conn, "bind(xor_key_pending)");
   SQLITE_TRY(sqlite3_bind_int(stmt, 3, rotation_state), conn, "bind(rotation_state)");
   SQLITE_TRY(sqlite3_bind_int64(stmt, 4, now), conn, "bind(last_updated)");
-  SQLITE_TRY(bind_required_text(stmt, 5, server_host), conn, "bind(server_host)");
-  SQLITE_TRY(sqlite3_bind_int(stmt, 6, server_port), conn, "bind(server_port)");
-  SQLITE_TRY(bind_required_text(stmt, 7, uid), conn, "bind(uid)");
-  SQLITE_TRY(bind_required_text(stmt, 8, ip_version), conn, "bind(ip_version)");
-  SQLITE_TRY_STEP_DONE(sqlite3_step(stmt), conn, "step(begin_rotation)");
-
-  if (sqlite3_changes(conn) != 1) {
-    log_error("[db] begin_rotation affected %d rows (expected 1): host=%s port=%d uid=%s", sqlite3_changes(conn), server_host,
-              server_port, uid);
-    err = -1;
-    goto err_cleanup;
-  }
+  try2(bind_node_key(conn, stmt, 5, server_host, server_port, uid, ip_version));
+  try2(step_one_row(conn, stmt, "begin_rotation", server_host, server_port, uid));
   err = 0;
 
 err_cleanup:
-  if (stmt)
+  if (stmt) {
     sqlite3_finalize(stmt);
+  }
   return err;
 }
 
 int tumgrd_db_complete_rotation(struct tumgrd_db *db, const char *server_host, int server_port, const char *uid,
                                 const char *ip_version, int64_t last_applied_at) {
-  sqlite3_stmt      *stmt = NULL;
-  int                err  = -1;
-  static const char *sql  = "UPDATE nodes"
-                            " SET rotation_state = 0, xor_key_pending = '', last_applied_at = ?"
-                            " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?"
-                            " AND rotation_state != 0;";
+  static const char *sql = "UPDATE nodes"
+                           " SET rotation_state = 0, xor_key_pending = '', last_applied_at = ?"
+                           " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?"
+                           " AND rotation_state != 0;";
+
+  sqlite3_stmt *stmt = NULL;
+  sqlite3      *conn = NULL;
+  int           err  = -1;
 
   if (!db || !db->conn || !server_host || !uid || !ip_version) {
     goto err_cleanup;
   }
-
-  sqlite3 *conn = db->conn;
+  conn = db->conn;
 
   SQLITE_TRY(sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL), conn, "prepare(complete_rotation)");
   SQLITE_TRY(sqlite3_bind_int64(stmt, 1, last_applied_at), conn, "bind(last_applied_at)");
-  SQLITE_TRY(bind_required_text(stmt, 2, server_host), conn, "bind(server_host)");
-  SQLITE_TRY(sqlite3_bind_int(stmt, 3, server_port), conn, "bind(server_port)");
-  SQLITE_TRY(bind_required_text(stmt, 4, uid), conn, "bind(uid)");
-  SQLITE_TRY(bind_required_text(stmt, 5, ip_version), conn, "bind(ip_version)");
-  SQLITE_TRY_STEP_DONE(sqlite3_step(stmt), conn, "step(complete_rotation)");
-
-  if (sqlite3_changes(conn) != 1) {
-    log_error("[db] complete_rotation affected %d rows (expected 1): host=%s port=%d uid=%s", sqlite3_changes(conn),
-              server_host, server_port, uid);
-    err = -1;
-    goto err_cleanup;
-  }
+  try2(bind_node_key(conn, stmt, 2, server_host, server_port, uid, ip_version));
+  try2(step_one_row(conn, stmt, "complete_rotation", server_host, server_port, uid));
   err = 0;
 
 err_cleanup:
-  if (stmt)
+  if (stmt) {
     sqlite3_finalize(stmt);
+  }
   return err;
 }
 
@@ -723,12 +740,14 @@ int tumgrd_db_update_rotation_state(struct tumgrd_db *db, const char *server_hos
   /* Transitions between pending states only (e.g. PENDING_REMOTE -> PENDING_LOCAL_RECOVERY).
    * Does not modify xor_key_pending. Use tumgrd_db_clear_rotation() to transition to NONE.
    * Both source and target must be pending states; any other call fails. */
-  sqlite3_stmt      *stmt = NULL;
-  int                err  = -1;
-  static const char *sql  = "UPDATE nodes"
-                            " SET rotation_state = ?"
-                            " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?"
-                            " AND rotation_state IN (?, ?);";
+  static const char *sql = "UPDATE nodes"
+                           " SET rotation_state = ?"
+                           " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?"
+                           " AND rotation_state IN (?, ?);";
+
+  sqlite3_stmt *stmt = NULL;
+  sqlite3      *conn = NULL;
+  int           err  = -1;
 
   if (!db || !db->conn || !server_host || !uid || !ip_version) {
     goto err_cleanup;
@@ -739,69 +758,51 @@ int tumgrd_db_update_rotation_state(struct tumgrd_db *db, const char *server_hos
               server_host, server_port, uid);
     goto err_cleanup;
   }
-
-  sqlite3 *conn = db->conn;
+  conn = db->conn;
 
   SQLITE_TRY(sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL), conn, "prepare(update_rotation_state)");
   SQLITE_TRY(sqlite3_bind_int(stmt, 1, rotation_state), conn, "bind(rotation_state)");
-  SQLITE_TRY(bind_required_text(stmt, 2, server_host), conn, "bind(server_host)");
-  SQLITE_TRY(sqlite3_bind_int(stmt, 3, server_port), conn, "bind(server_port)");
-  SQLITE_TRY(bind_required_text(stmt, 4, uid), conn, "bind(uid)");
-  SQLITE_TRY(bind_required_text(stmt, 5, ip_version), conn, "bind(ip_version)");
+  try2(bind_node_key(conn, stmt, 2, server_host, server_port, uid, ip_version));
   SQLITE_TRY(sqlite3_bind_int(stmt, 6, TUMGRD_ROTATION_PENDING_REMOTE), conn, "bind(old_pending_remote)");
   SQLITE_TRY(sqlite3_bind_int(stmt, 7, TUMGRD_ROTATION_PENDING_LOCAL_RECOVERY), conn, "bind(old_pending_local_recovery)");
-  SQLITE_TRY_STEP_DONE(sqlite3_step(stmt), conn, "step(update_rotation_state)");
-
-  if (sqlite3_changes(conn) != 1) {
-    log_error("[db] update_rotation_state affected %d rows (expected 1): host=%s port=%d uid=%s state=%d",
-              sqlite3_changes(conn), server_host, server_port, uid, rotation_state);
-    err = -1;
-    goto err_cleanup;
-  }
+  try2(step_one_row(conn, stmt, "update_rotation_state", server_host, server_port, uid));
   err = 0;
 
 err_cleanup:
-  if (stmt)
+  if (stmt) {
     sqlite3_finalize(stmt);
+  }
   return err;
 }
 
 int tumgrd_db_replace_rotation(struct tumgrd_db *db, const char *server_host, int server_port, const char *uid,
                                const char *ip_version, const char *new_xor_key, int64_t now) {
-  sqlite3_stmt      *stmt = NULL;
-  int                err  = -1;
-  static const char *sql  = "UPDATE nodes"
-                            " SET xor_key = ?, xor_key_pending = ?, rotation_state = ?, last_updated = ?"
-                            " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?;";
+  static const char *sql = "UPDATE nodes"
+                           " SET xor_key = ?, xor_key_pending = ?, rotation_state = ?, last_updated = ?"
+                           " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?;";
+
+  sqlite3_stmt *stmt = NULL;
+  sqlite3      *conn = NULL;
+  int           err  = -1;
 
   if (!db || !db->conn || !server_host || !uid || !ip_version || !new_xor_key) {
     goto err_cleanup;
   }
-
-  sqlite3 *conn = db->conn;
+  conn = db->conn;
 
   SQLITE_TRY(sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL), conn, "prepare(replace_rotation)");
   SQLITE_TRY(bind_required_text(stmt, 1, new_xor_key), conn, "bind(xor_key)");
   SQLITE_TRY(bind_required_text(stmt, 2, new_xor_key), conn, "bind(xor_key_pending)");
   SQLITE_TRY(sqlite3_bind_int(stmt, 3, TUMGRD_ROTATION_PENDING_REMOTE), conn, "bind(rotation_state)");
   SQLITE_TRY(sqlite3_bind_int64(stmt, 4, now), conn, "bind(last_updated)");
-  SQLITE_TRY(bind_required_text(stmt, 5, server_host), conn, "bind(server_host)");
-  SQLITE_TRY(sqlite3_bind_int(stmt, 6, server_port), conn, "bind(server_port)");
-  SQLITE_TRY(bind_required_text(stmt, 7, uid), conn, "bind(uid)");
-  SQLITE_TRY(bind_required_text(stmt, 8, ip_version), conn, "bind(ip_version)");
-  SQLITE_TRY_STEP_DONE(sqlite3_step(stmt), conn, "step(replace_rotation)");
-
-  if (sqlite3_changes(conn) != 1) {
-    log_error("[db] replace_rotation affected %d rows (expected 1): host=%s port=%d uid=%s", sqlite3_changes(conn), server_host,
-              server_port, uid);
-    err = -1;
-    goto err_cleanup;
-  }
+  try2(bind_node_key(conn, stmt, 5, server_host, server_port, uid, ip_version));
+  try2(step_one_row(conn, stmt, "replace_rotation", server_host, server_port, uid));
   err = 0;
 
 err_cleanup:
-  if (stmt)
+  if (stmt) {
     sqlite3_finalize(stmt);
+  }
   return err;
 }
 
@@ -810,36 +811,28 @@ int tumgrd_db_clear_rotation(struct tumgrd_db *db, const char *server_host, int 
   /* Atomically resets to NONE and clears xor_key_pending.
    * Use for corruption self-heal (without XOR) or non-XOR reset.
    * For corruption WITH XOR, use tumgrd_db_replace_rotation() instead. */
-  sqlite3_stmt      *stmt = NULL;
-  int                err  = -1;
-  static const char *sql  = "UPDATE nodes"
-                            " SET rotation_state = 0, xor_key_pending = ''"
-                            " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?;";
+  static const char *sql = "UPDATE nodes"
+                           " SET rotation_state = 0, xor_key_pending = ''"
+                           " WHERE server_host = ? AND server_port = ? AND uid = ? AND ip_version = ?;";
+
+  sqlite3_stmt *stmt = NULL;
+  sqlite3      *conn = NULL;
+  int           err  = -1;
 
   if (!db || !db->conn || !server_host || !uid || !ip_version) {
     goto err_cleanup;
   }
-
-  sqlite3 *conn = db->conn;
+  conn = db->conn;
 
   SQLITE_TRY(sqlite3_prepare_v2(conn, sql, -1, &stmt, NULL), conn, "prepare(clear_rotation)");
-  SQLITE_TRY(bind_required_text(stmt, 1, server_host), conn, "bind(server_host)");
-  SQLITE_TRY(sqlite3_bind_int(stmt, 2, server_port), conn, "bind(server_port)");
-  SQLITE_TRY(bind_required_text(stmt, 3, uid), conn, "bind(uid)");
-  SQLITE_TRY(bind_required_text(stmt, 4, ip_version), conn, "bind(ip_version)");
-  SQLITE_TRY_STEP_DONE(sqlite3_step(stmt), conn, "step(clear_rotation)");
-
-  if (sqlite3_changes(conn) != 1) {
-    log_error("[db] clear_rotation affected %d rows (expected 1): host=%s port=%d uid=%s", sqlite3_changes(conn), server_host,
-              server_port, uid);
-    err = -1;
-    goto err_cleanup;
-  }
+  try2(bind_node_key(conn, stmt, 1, server_host, server_port, uid, ip_version));
+  try2(step_one_row(conn, stmt, "clear_rotation", server_host, server_port, uid));
   err = 0;
 
 err_cleanup:
-  if (stmt)
+  if (stmt) {
     sqlite3_finalize(stmt);
+  }
   return err;
 }
 
