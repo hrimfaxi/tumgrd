@@ -706,7 +706,9 @@ static void net_event_cb(struct ubus_context *ctx, struct ubus_event_handler *ev
 
     err = check_wan_interface(ifname, &is_wan);
     if (err) {
-      log_error("[uci] check wan interface failed: %d", err);
+      /* 未编译 UCI，或 UCI 查询失败：这个构建没有 WAN 快速通道，只能靠周期轮询。
+       * 属于正常降级，不是故障，所以不打 error */
+      log_debug("[ubus] wan detection unavailable (err=%d) for %s, relying on periodic reconcile", err, ifname);
       return;
     }
 
