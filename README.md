@@ -278,20 +278,22 @@ make
 
 ### OpenWrt Cross-Compilation
 
-Taking aarch64 as an example:
+Pick the entry point for your target:
 
 ```bash
-mkdir build-aarch64
-cd build-aarch64
-cmake -DCMAKE_TOOLCHAIN_FILE=../openwrt-aarch64.cmake ..
-make
+./openwrt-aarch64.sh    # mediatek-filogic
+./openwrt-x86_64.sh
+./openwrt-ramips.sh
 ```
 
-The project provides the following toolchain files:
+The OpenWrt SDK is not hard-coded. On first run the script uses the single
+matching SDK under `$HOME/temp/openwrt-sdk-*`, or asks with `gum` when there
+are several, and caches the answer in `.sdk-<arch>.conf`. Re-select with
+`./openwrt-aarch64.sh select`, or point at a specific SDK with
+`OPENWRT_SDK=/path/to/sdk ./openwrt-aarch64.sh`.
 
-- `openwrt-aarch64.cmake`
-- `openwrt-x86_64.cmake`
-- `openwrt-ramips.cmake`
+The result is always `build/tumgrd`. The toolchain definition lives in
+`openwrt.cmake`.
 
 ### Building OpenWrt Packages (ipk / apk)
 

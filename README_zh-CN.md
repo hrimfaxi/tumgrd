@@ -278,20 +278,20 @@ make
 
 ### OpenWrt 交叉编译
 
-以 aarch64 为例：
+按目标平台选入口：
 
 ```bash
-mkdir build-aarch64
-cd build-aarch64
-cmake -DCMAKE_TOOLCHAIN_FILE=../openwrt-aarch64.cmake ..
-make
+./openwrt-aarch64.sh    # mediatek-filogic
+./openwrt-x86_64.sh
+./openwrt-ramips.sh
 ```
 
-项目提供以下 toolchain 文件：
+SDK 路径不写死：首次运行时自动使用 `$HOME/temp/openwrt-sdk-*` 下唯一匹配该架构的
+SDK，有多个候选则用 `gum` 选择，结果缓存到 `.sdk-<arch>.conf`。重新选择用
+`./openwrt-aarch64.sh select`，临时指定 SDK 用
+`OPENWRT_SDK=/path/to/sdk ./openwrt-aarch64.sh`。
 
-- `openwrt-aarch64.cmake`
-- `openwrt-x86_64.cmake`
-- `openwrt-ramips.cmake`
+产物固定在 `build/tumgrd`，工具链定义见 `openwrt.cmake`。
 
 ### 构建 OpenWrt 安装包（ipk / apk）
 

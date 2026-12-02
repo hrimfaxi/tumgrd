@@ -10,13 +10,13 @@
 # 本地构建（需要主机上有 libubox、libubus、sqlite3 头文件）
 mkdir build && cd build && cmake .. && make
 
-# 交叉编译 OpenWrt aarch64
-mkdir build-aarch64 && cd build-aarch64
-cmake -DCMAKE_TOOLCHAIN_FILE=../openwrt-aarch64.cmake ..
-make
+# 交叉编译 OpenWrt：按平台选入口
+./openwrt-aarch64.sh
+./openwrt-x86_64.sh
+./openwrt-ramips.sh
 ```
 
-工具链文件：`openwrt-aarch64.cmake`、`openwrt-x86_64.cmake`、`openwrt-ramips.cmake`。每个文件硬编码了 SDK 路径（`$HOME/temp/openwrt-sdk-*`），交叉编译前需要修改路径。
+三个入口脚本都是 `build.sh <arch>` 的薄封装，产物在 `build/tumgrd`。SDK 路径不写死：首次运行时自动使用 `$HOME/temp/openwrt-sdk-*` 下唯一匹配该架构的 SDK，有多个候选则用 `gum` 选择，结果缓存到 `.sdk-<arch>.conf`（已 gitignore）。`./openwrt-aarch64.sh select` 可重新选择，`OPENWRT_SDK=/path` 可临时指定，`SDK_ROOT` 可改候选目录。工具链定义见唯一的 `openwrt.cmake`（接受 `-DOPENWRT_SDK_PATH` 和 `-DARCH`）。
 
 项目没有测试套件、没有 CI、没有 `make test`。验证方式为手动：在 OpenWrt 设备或支持 ubus 的环境中运行 `tumgrd`。
 
