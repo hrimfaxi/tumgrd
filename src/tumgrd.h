@@ -18,8 +18,10 @@ struct tumgrd_ctx {
   bool                      ubus_obj_added;
 };
 
-#define TUMGRD_DB_PATH               "/lib/tumgrd/tumgrd.db"
-#define TUMGRD_DEFAULT_IP_CHECK_URL  "http://ip.3322.net/"
+#define TUMGRD_DB_PATH "/lib/tumgrd/tumgrd.db"
+#ifndef TUMGRD_DEFAULT_IP_CHECK_URL
+#define TUMGRD_DEFAULT_IP_CHECK_URL "http://ip.3322.net/"
+#endif
 #define TUMGRD_DEFAULT_IP_CHECK_HOST "ip.3322.net"
 #define TUMGRD_DEFAULT_IP_CHECK_PATH "/"
 #define TUMGRD_DEFAULT_IP_CHECK_PORT 80

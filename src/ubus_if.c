@@ -1,5 +1,6 @@
 #include "ubus_if.h"
 #include "helper.h"
+#include "ipdetect.h"
 #include "log.h"
 
 #include "reconcile.h"
@@ -225,6 +226,13 @@ static int handle_register(struct ubus_context *ctx, struct ubus_object *obj, st
     return UBUS_STATUS_INVALID_ARGUMENT;
   }
 
+  if (!is_safe_id(server_host)) {
+    /* 控制字符会跑进日志和 tumgr 的表格（内嵌换行会破坏列对齐），主机名里也没有空格。
+     * 值本身就是不可信的，日志里不打印它，只记 uid（已通过 is_safe_id 校验） */
+    log_error("[register] server_host for uid=%s contains control characters or spaces", uid);
+    return UBUS_STATUS_INVALID_ARGUMENT;
+  }
+
   if (server_port <= 0 || server_port > 65535) {
     log_error("[register] invalid server_port: %d", server_port);
     return UBUS_STATUS_INVALID_ARGUMENT;
@@ -292,7 +300,17 @@ static int handle_register(struct ubus_context *ctx, struct ubus_object *obj, st
   }
 
   if (tb[REG_IP_CHECK_URL]) {
-    snprintf(node.ip_check_url, sizeof(node.ip_check_url), "%s", blobmsg_get_string(tb[REG_IP_CHECK_URL]));
+    const char *url = blobmsg_get_string(tb[REG_IP_CHECK_URL]);
+
+    /* 存不下就会被截断成另一个 URL，检测永远失败 */
+    if (strlen(url) >= sizeof(node.ip_check_url)) {
+      log_error("[register] ip_check_url too long: %zu bytes (max %zu)", strlen(url), sizeof(node.ip_check_url) - 1);
+      return UBUS_STATUS_INVALID_ARGUMENT;
+    }
+    if (ipdetect_check_url(url) != 0) {
+      return UBUS_STATUS_INVALID_ARGUMENT;
+    }
+    snprintf(node.ip_check_url, sizeof(node.ip_check_url), "%s", url);
   }
 
   snprintf(node.ip_version, sizeof(node.ip_version), "%s", ip_version);

@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -25,14 +26,138 @@ void set_ipdetect_fwmark(int mark) {
   g_ipdetect_fwmark = mark;
 }
 
-static int is_ipv4(const char *s) {
-  struct in_addr addr4;
-  return s && inet_pton(AF_INET, s, &addr4) == 1;
-}
-
 static int is_ipv6(const char *s) {
   struct in6_addr addr6;
   return s && inet_pton(AF_INET6, s, &addr6) == 1;
+}
+
+/* 检测服务给出的必须是全球可路由地址：私网、回环、链路本地、CGNAT、基准测试、
+ * 文档地址、多播等特殊用途前缀都会被拒（列表见下面两张表，不求穷举）。一旦把它们当成隧道地址用，隧道就指向一个到不了的地方，
+ * 而且下一轮会因为"IP 没变"不再纠正，故障是静默的。典型场景是强制门户或路由器
+ * 状态页返回 200 的 HTML，页里的 192.168.x.x 正好长得像答案。
+ * 前缀见 RFC 6890（特殊用途地址登记表）。 */
+static const struct {
+  uint32_t net;
+  uint8_t  bits;
+} reserved_v4[] = {
+  {0x00000000u, 8},  /* 0/8          本网络 */
+  {0x0A000000u, 8},  /* 10/8         私有 */
+  {0x64400000u, 10}, /* 100.64/10    CGNAT */
+  {0x7F000000u, 8},  /* 127/8        回环 */
+  {0xA9FE0000u, 16}, /* 169.254/16   链路本地 */
+  {0xAC100000u, 12}, /* 172.16/12    私有 */
+  {0xC0000000u, 24}, /* 192.0.0/24   IETF 协议分配 */
+  {0xC0000200u, 24}, /* 192.0.2/24   TEST-NET-1 */
+  {0xC0A80000u, 16}, /* 192.168/16   私有 */
+  {0xC6120000u, 15}, /* 198.18/15    基准测试 */
+  {0xC6336400u, 24}, /* 198.51.100/24 TEST-NET-2 */
+  {0xCB007100u, 24}, /* 203.0.113/24 TEST-NET-3 */
+  {0xE0000000u, 4},  /* 224/4        多播 */
+  {0xF0000000u, 4},  /* 240/4        保留 + 广播 */
+};
+
+static bool v4_in_prefix(uint32_t addr, uint32_t net, unsigned bits) {
+  uint32_t mask = 0xFFFFFFFFu << (32 - bits);
+
+  return (addr & mask) == (net & mask);
+}
+
+static bool ipv4_is_public(const struct in_addr *addr) {
+  uint32_t a = ntohl(addr->s_addr);
+  size_t   i;
+
+  for (i = 0; i < sizeof(reserved_v4) / sizeof(reserved_v4[0]); i++) {
+    if (v4_in_prefix(a, reserved_v4[i].net, reserved_v4[i].bits)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+static bool v6_in_prefix(const struct in6_addr *addr, const uint8_t *prefix, unsigned bits) {
+  unsigned full = bits / 8;
+  unsigned i;
+
+  for (i = 0; i < full; i++) {
+    if (addr->s6_addr[i] != prefix[i]) {
+      return false;
+    }
+  }
+  if (bits % 8 != 0) {
+    uint8_t mask = (uint8_t) (0xFF << (8 - bits % 8));
+
+    return (addr->s6_addr[full] & mask) == (prefix[full] & mask);
+  }
+
+  return true;
+}
+
+/* IPv6 特殊用途前缀（IANA IPv6 Special-Purpose Address Registry 里的常见项，不是穷举）。
+ * 这里列的是"本项目不接受作为公网端点"的特殊用途前缀（Teredo 是过渡机制，按端点策略拒绝），
+ * 不是"不可能被路由"。不要整段封父前缀：2001::/23 里的 2001:3::/32（AMT）和
+ * 2001:1::1/128 在 IANA 里是 Globally Reachable，封掉就是误拒。 */
+static const struct {
+  uint8_t prefix[16];
+  uint8_t bits;
+} reserved_v6[] = {
+  {{0x01, 0x00}, 64},                         /* 100::/64      丢弃专用 */
+  {{0x20, 0x01}, 32},                         /* 2001::/32     Teredo */
+  {{0x20, 0x01, 0x00, 0x02}, 48},             /* 2001:2::/48   基准测试 */
+  {{0x20, 0x01, 0x00, 0x10}, 28},             /* 2001:10::/28  ORCHID（已废弃） */
+  {{0x20, 0x01, 0x00, 0x20}, 28},             /* 2001:20::/28  ORCHIDv2 */
+  {{0x20, 0x01, 0x0d, 0xb8}, 32},             /* 2001:db8::/32 文档 */
+  {{0x20, 0x02}, 16},                         /* 2002::/16     6to4（已废弃） */
+  {{0xfe, 0xc0}, 10},                         /* fec0::/10     站点本地（RFC 3879 已弃用） */
+  {{0x3f, 0xff}, 20},                         /* 3fff::/20     文档 */
+  {{0x00, 0x64, 0xff, 0x9b}, 96},             /* 64:ff9b::/96  NAT64 知名前缀 */
+  {{0x00, 0x64, 0xff, 0x9b, 0x00, 0x01}, 48}, /* 64:ff9b:1::/48 NAT64 本地使用 */
+};
+
+static bool ipv6_is_public(const struct in6_addr *addr) {
+  size_t i;
+
+  if (IN6_IS_ADDR_UNSPECIFIED(addr) || IN6_IS_ADDR_LOOPBACK(addr) || IN6_IS_ADDR_LINKLOCAL(addr) ||
+      IN6_IS_ADDR_MULTICAST(addr) || IN6_IS_ADDR_V4MAPPED(addr) || IN6_IS_ADDR_V4COMPAT(addr)) {
+    return false;
+  }
+  if ((addr->s6_addr[0] & 0xfe) == 0xfc) {
+    return false; /* fc00::/7 唯一本地地址 */
+  }
+
+  for (i = 0; i < sizeof(reserved_v6) / sizeof(reserved_v6[0]); i++) {
+    if (v6_in_prefix(addr, reserved_v6[i].prefix, reserved_v6[i].bits)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/* 按地址族接受一个候选 IP，非公网地址只记 debug 日志后跳过 */
+static int accept_ip(const char *s, int family, char *out, size_t out_len) {
+  struct in_addr  addr4;
+  struct in6_addr addr6;
+
+  if ((family == 0 || family == 4) && s && inet_pton(AF_INET, s, &addr4) == 1) {
+    if (ipv4_is_public(&addr4)) {
+      copy_string(out, out_len, s);
+      return 0;
+    }
+    log_debug("[ipdetect] rejecting non-public address %s", s);
+    return -1;
+  }
+
+  if ((family == 0 || family == 6) && s && inet_pton(AF_INET6, s, &addr6) == 1) {
+    if (ipv6_is_public(&addr6)) {
+      copy_string(out, out_len, s);
+      return 0;
+    }
+    log_debug("[ipdetect] rejecting non-public address %s", s);
+    return -1;
+  }
+
+  return -1;
 }
 
 static int ip_family_from_version(const char *ip_version) {
@@ -68,13 +193,7 @@ static int extract_ip(const char *text, const char *ip_version, char *out, size_
   /*
    * 最常见情况：响应体本身就是一个 IP
    */
-  if ((family == 0 || family == 4) && is_ipv4(buf)) {
-    snprintf(out, out_len, "%s", buf);
-    return 0;
-  }
-
-  if ((family == 0 || family == 6) && is_ipv6(buf)) {
-    snprintf(out, out_len, "%s", buf);
+  if (accept_ip(buf, family, out, out_len) == 0) {
     return 0;
   }
 
@@ -107,13 +226,7 @@ static int extract_ip(const char *text, const char *ip_version, char *out, size_
       continue;
     }
 
-    if ((family == 0 || family == 4) && is_ipv4(token)) {
-      copy_string(out, out_len, token);
-      return 0;
-    }
-
-    if ((family == 0 || family == 6) && is_ipv6(token)) {
-      copy_string(out, out_len, token);
+    if (accept_ip(token, family, out, out_len) == 0) {
       return 0;
     }
   }
@@ -299,7 +412,7 @@ static int parse_url_host_path(const char *url, char *host, size_t host_size, in
   if (!has_url_scheme(url)) {
     /* 无 scheme 的裸主机名按 http 处理，兼容存量 ip.3322.net 配置 */
     log_debug("[ipdetect] URL without scheme, assuming http: %s", url);
-  } else if (strncmp(url, "http://", 7) == 0) {
+  } else if (strncasecmp(url, "http://", 7) == 0) { /* scheme 大小写不敏感（RFC 3986） */
     p += 7;
   } else {
     log_error("[ipdetect] unsupported URL scheme: %s (only http:// supported)", url);
@@ -375,6 +488,18 @@ static int parse_url_host_path(const char *url, char *host, size_t host_size, in
   strcpy(path, path_start);
 
   return 0;
+}
+
+int ipdetect_check_url(const char *url) {
+  char host[128];
+  char path[256];
+  int  port = TUMGRD_DEFAULT_IP_CHECK_PORT;
+
+  if (!url || url[0] == '\0') {
+    return 0; /* 空串 = 用默认 URL */
+  }
+
+  return parse_url_host_path(url, host, sizeof(host), &port, path, sizeof(path));
 }
 
 /**
