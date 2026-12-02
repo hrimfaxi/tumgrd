@@ -168,6 +168,11 @@ int tumgrd_reconcile_one(struct tumgrd_db *db, const struct tumgrd_config *cfg, 
     return 0;
   }
 
+  /* 先落盘 syncing：若 daemon 在 server_add 与本地重建之间被杀或断电，重启后
+   * status 仍是 syncing，was_error 会把这个节点重新应用一次，不会停在半应用状态 */
+  try2(mark_runtime(db, node, node->current_ip, TUMGRD_STATUS_SYNCING, now_unix()), "[reconcile] mark syncing failed uid=%s",
+       node->uid);
+
   try2(tumgrd_runner_server_add(node, cfg, detected_ip), "[reconcile] server-add failed uid=%s ip=%s", node->uid, detected_ip);
   server_apply_succeeded = true;
 
