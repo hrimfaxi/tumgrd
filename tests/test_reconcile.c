@@ -45,6 +45,7 @@ static char  g_log[512];
 static char  g_fail[512];
 static char  g_count[512];
 static char  g_ktuctl_fail[512];
+static char  g_chatty[512];
 static pid_t g_server = -1;
 
 /* 设备上不需要，但测试会在 /tmp 里留下一堆文件：逐个删掉再 rmdir */
@@ -205,6 +206,7 @@ int main(void) {
   snprintf(g_fail, sizeof(g_fail), "%s/FAIL", g_dir);
   snprintf(g_count, sizeof(g_count), "%s/requests", g_dir);
   snprintf(g_ktuctl_fail, sizeof(g_ktuctl_fail), "%s/KTUCTL_FAIL", g_dir);
+  snprintf(g_chatty, sizeof(g_chatty), "%s/CHATTY", g_dir);
   snprintf(dbpath, sizeof(dbpath), "%s/nodes.db", g_dir);
 
   {
@@ -216,7 +218,15 @@ int main(void) {
                      "echo tuctl_client >> \"$TUMGRD_TEST_LOG\"\n"
                      "cat >> \"$TUMGRD_TEST_LOG\"\n"
                      "if [ -f \"$TUMGRD_TEST_FAIL\" ]; then exit 1; fi\n"
-                     "printf 'server updated:\\n'\n");
+                     "printf 'server updated:\\n'\n"
+                     "if [ -f \"$TUMGRD_TEST_CHATTY\" ]; then\n"
+                     "  i=0\n"
+                     "  while [ $i -lt 120 ]; do\n"
+                     "    printf 'stdout-padding-%04d-0123456789012345678901234567890123456789\\n' \"$i\"\n"
+                     "    printf 'stderr-padding-%04d-0123456789012345678901234567890123456789\\n' \"$i\" >&2\n"
+                     "    i=$((i + 1))\n"
+                     "  done\n"
+                     "fi\n");
     snprintf(tool, sizeof(tool), "%s/ktuctl", g_dir);
     rc |= write_exec(tool, "#!/bin/sh\n"
                      "echo \"ktuctl $*\" >> \"$TUMGRD_TEST_LOG\"\n"
@@ -237,6 +247,7 @@ int main(void) {
   setenv("TUMGRD_TEST_LOG", g_log, 1);
   setenv("TUMGRD_TEST_FAIL", g_fail, 1);
   setenv("TUMGRD_TEST_KTUCTL_FAIL", g_ktuctl_fail, 1);
+  setenv("TUMGRD_TEST_CHATTY", g_chatty, 1);
 
   /* 先把数据库建好再起假服务：早退时不会留下一个占着端口的子进程，
    * 同一个构建目录的下一次运行也就不会在 bind() 上失败 */
@@ -389,6 +400,21 @@ int main(void) {
     CHECK(strcmp(out.xor_key, pending_key) == 0);
     CHECK(log_line_has("client-add", pending_key));
   }
+
+  printf("reconcile: output larger than the capture buffers\n");
+  /* 子进程往 stdout/stderr 各写 ~7KB。缓冲区满了如果直接关读端，子进程会吃 SIGPIPE
+   * 被杀，一次成功的 server-add 就被判成失败。 */
+  add_node(&db, "n7", 1451, "ipv4", 0, "key-old-7", 0);
+  if (write_exec(g_chatty, "") != 0) {
+    failures++;
+    goto out;
+  }
+  log_reset();
+  CHECK(tumgrd_reconcile_all(&db, &cfg, false) == 0);
+  CHECK(get_node(&db, "n7", &out) == 0);
+  CHECK(strcmp(out.status, TUMGRD_STATUS_ACTIVE) == 0);
+  CHECK(log_line_has("server-add", "key-old-7"));
+  unlink(g_chatty);
 
   printf("reconcile: an auto node cannot poison the ipv4 slot\n");
   /* 端点只回 v6：自动模式节点会拿到 v6 地址；显式 ipv4 的节点必须自己重新探测并失败，

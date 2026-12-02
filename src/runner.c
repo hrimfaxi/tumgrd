@@ -238,6 +238,7 @@ static const char *ip_version_flag(const char *ip_version) {
  * EINTR 再被重试），检查点永远到不了，看门狗静默失效且没有任何日志。
  */
 static int read_all_fd(int fd, char *buf, size_t buf_len) {
+  char    scratch[512];
   ssize_t nread = 0;
   size_t  used  = 0;
   int     err   = 0;
@@ -249,7 +250,14 @@ static int read_all_fd(int fd, char *buf, size_t buf_len) {
   buf[0] = '\0';
 
   for (;;) {
-    nread = read(fd, buf + used, buf_len - 1 - used);
+    /* 缓冲区满了也必须继续读，读到 EOF 为止：提前关闭读端会让还在写的子进程吃
+     * SIGPIPE 被杀，于是一次成功的调用被当成失败（节点会一直重试）。多出来的
+     * 字节丢进 scratch，只保留前 buf_len-1 个字符。 */
+    if (used < buf_len - 1) {
+      nread = read(fd, buf + used, buf_len - 1 - used);
+    } else {
+      nread = read(fd, scratch, sizeof(scratch));
+    }
 
     if (nread == 0) {
       break; /* EOF：子进程关掉了写端 */
@@ -263,9 +271,8 @@ static int read_all_fd(int fd, char *buf, size_t buf_len) {
       break;
     }
 
-    used += (size_t) nread;
-    if (used >= buf_len - 1) {
-      break; /* 缓冲区满 */
+    if (used < buf_len - 1) {
+      used += (size_t) nread;
     }
   }
 
