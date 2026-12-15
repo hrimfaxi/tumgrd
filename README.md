@@ -390,6 +390,10 @@ tumgr deregister -uid my-node-01 \
   -ip-version ipv4
 ```
 
+`-ip-version` is part of the node identity and must match the value used at
+registration time; omit it (or pass `""`) for nodes registered without
+`-ip-version` (auto mode).
+
 #### Manual Refresh
 
 Refresh a single node:
@@ -401,6 +405,8 @@ tumgr refresh -uid my-node-01 \
   -ip-version ipv4 \
   -force
 ```
+
+The same identity rule applies to `-ip-version` here.
 
 Refresh all nodes:
 

@@ -388,6 +388,9 @@ tumgr deregister -uid my-node-01 \
   -ip-version ipv4
 ```
 
+`-ip-version` 是节点标识的一部分，必须与注册时的取值一致；注册时没给
+`-ip-version`（自动模式）的节点请省略该选项或传 `""`。
+
 #### 手动刷新
 
 刷新一个节点：
@@ -399,6 +402,8 @@ tumgr refresh -uid my-node-01 \
   -ip-version ipv4 \
   -force
 ```
+
+刷新单个节点时 `-ip-version` 的规则与注销相同。
 
 刷新全部节点：
 

@@ -119,7 +119,7 @@ Remove a tunnel node from the system.
     "uid": "string (required)",
     "server_host": "string (required)",
     "server_port": "integer (required)",
-    "ip_version": "string (optional)"
+    "ip_version": "string (optional; must match the registered value, \"\" for auto)"
 }
 ```
 
@@ -154,11 +154,16 @@ Remove a tunnel node from the system.
 ubus call tumgrd deregister '{
     "uid": "my-node-01",
     "server_host": "192.168.1.100",
-    "server_port": 14801
+    "server_port": 14801,
+    "ip_version": ""
 }'
 ```
 
 **Notes:**
+- `ip_version` is part of the node identity: it must be the value the node was
+  registered with (`ipv4`, `ipv6`, or empty/omitted for auto). A missing field is
+  read as `""`, so it only matches nodes registered in auto mode; any other node
+  answers `not_found`
 - The method attempts to clean up both server and client configurations
 - Even if cleanup fails, the database record is removed
 - Returns detailed status about what was successfully cleaned up
@@ -185,7 +190,7 @@ Force reconciliation of tunnel nodes.
 - `uid`: Specific node to refresh (required if `all` is false)
 - `server_host`: Server host (required if `all` is false)
 - `server_port`: Server port (required if `all` is false)
-- `ip_version`: IP version (optional)
+- `ip_version`: IP version; must match the registered value (`""` for auto), same rule as `deregister`
 
 **Response:**
 ```json

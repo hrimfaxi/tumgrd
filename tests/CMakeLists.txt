@@ -79,4 +79,9 @@ add_test(NAME tumgr_status
 )
 set_tests_properties(tumgr_status PROPERTIES SKIP_RETURN_CODE 77)
 
+# tumgr 命令行到 ubus 载荷的回归测试（假 ubus 只记录参数）
+add_test(NAME tumgr_cli
+  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/test_tumgr_cli.sh ${CMAKE_CURRENT_SOURCE_DIR}/../tumgr
+)
+
 # vim: set sw=2 ts=2 et:

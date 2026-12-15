@@ -8,8 +8,8 @@ usage() {
   cat <<'EOF'
   Usage:
   tumgr register -uid <uid> -server-host <host> -server-port <port> -client-port <port> -psk <psk> [-memlimit <n>] [-description <text>] [-client-comment <text>] [-ip-check-url <url>] [-ip-version <ipv4|ipv6>] [-lifetime <sec>] [-socket <path>]
-  tumgr deregister -uid <uid> -server-host <host> -server-port <port> -ip-version <ipv4|ipv6> [-socket <path>]
-  tumgr refresh    -uid <uid> -server-host <host> -server-port <port> -ip-version <ipv4|ipv6> [-force] [-socket <path>]
+  tumgr deregister -uid <uid> -server-host <host> -server-port <port> [-ip-version <ipv4|ipv6>] [-socket <path>]
+  tumgr refresh    -uid <uid> -server-host <host> -server-port <port> [-ip-version <ipv4|ipv6>] [-force] [-socket <path>]
   tumgr refresh -all [-force] [-socket <path>]
   tumgr status [-json] [-socket <path>]
   tumgr dump [-socket <path>]
@@ -238,7 +238,7 @@ cmd_deregister() {
   need_arg "-uid" "$uid"
   need_arg "-server-host" "$server_host"
   need_arg "-server-port" "$server_port"
-  need_arg "-ip-version" "$ip_version"
+  # -ip-version 是节点主键的一部分：省略/留空表示注册时为"自动"的节点
 
   is_uint "$server_port" || err "-server-port must be an integer"
 
@@ -311,7 +311,7 @@ cmd_refresh() {
     need_arg "-uid" "$uid"
     need_arg "-server-host" "$server_host"
     need_arg "-server-port" "$server_port"
-    need_arg "-ip-version" "$ip_version"
+    # -ip-version 省略/留空 = 注册时的"自动"，与 deregister 一致
     is_uint "$server_port" || err "-server-port must be an integer"
   fi
 
