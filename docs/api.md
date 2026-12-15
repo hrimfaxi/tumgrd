@@ -45,7 +45,8 @@ Register a new tunnel node or update an existing one.
     "memlimit": "integer (optional)",
     "ip_check_url": "string (optional)",
     "ip_version": "string (optional)",
-    "xor": "string (optional)"
+    "xor": "string (optional)",
+    "lifetime": "integer (optional)"
 }
 ```
 
@@ -64,6 +65,12 @@ Register a new tunnel node or update an existing one.
   routable addresses
 - `ip_version`: IP version to use (`ipv4`, `ipv6`, or empty for auto)
 - `xor`: XOR key for traffic obfuscation
+- `lifetime`: XOR key lifetime in seconds, `0`..`2147483647`. `0` disables
+  rotation, any other value must be at least `60`. When a node is created without
+  this field it inherits the daemon's `--lifetime` setting (default `0`); when an
+  existing node is updated without it, its current value is kept. Once the
+  lifetime has elapsed since the last successful apply, the XOR key is rotated on
+  the next reconcile
 
 **Response:**
 ```json
@@ -85,7 +92,11 @@ Register a new tunnel node or update an existing one.
     "created_at": integer,
     "last_updated": integer,
     "memlimit": integer,
-    "xor": "string"
+    "xor": "string",
+    "lifetime": integer,
+    "expires_at": integer,
+    "rotation_state": integer,
+    "xor_key_pending": "string"
 }
 ```
 
@@ -145,7 +156,11 @@ Remove a tunnel node from the system.
     "created_at": integer,
     "last_updated": integer,
     "memlimit": integer,
-    "xor": "string"
+    "xor": "string",
+    "lifetime": integer,
+    "expires_at": integer,
+    "rotation_state": integer,
+    "xor_key_pending": "string"
 }
 ```
 
@@ -250,7 +265,11 @@ Get status of all registered tunnel nodes.
             "created_at": integer,
             "last_updated": integer,
             "memlimit": integer,
-            "xor": "string"
+            "xor": "string",
+            "lifetime": integer,
+            "expires_at": integer,
+            "rotation_state": integer,
+            "xor_key_pending": "string"
         }
     ]
 }
@@ -289,6 +308,10 @@ The node object contains the following fields:
 | `last_updated` | integer | Last update timestamp (Unix epoch) |
 | `memlimit` | integer | Memory limit for password hashing |
 | `xor` | string | XOR key for traffic obfuscation |
+| `lifetime` | integer | XOR key lifetime in seconds; `0` disables rotation |
+| `expires_at` | integer | `last_applied_at + lifetime`; omitted when `lifetime` is `0` (a new node already carries a `last_applied_at` from creation) |
+| `rotation_state` | integer | `0` none, `1` pending on the server, `2` pending locally |
+| `xor_key_pending` | string | Next XOR key while a rotation is in progress; omitted otherwise |
 
 ### Status Values
 

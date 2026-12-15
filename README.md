@@ -368,7 +368,14 @@ Optional parameters:
 -memlimit <bytes>
 -ip-check-url <url>
 -ip-version <ipv4|ipv6>
+-lifetime <seconds>
 ```
+
+`-lifetime` sets the XOR key lifetime in seconds: `0` disables rotation, any
+other value must be between `60` and `2147483647`. Omitting it on a new node
+inherits the daemon's `--lifetime` (default `0`); omitting it when updating a
+node keeps the current value. Once the lifetime has elapsed since the last
+successful apply, the key is rotated on the next reconcile.
 
 Example with 1 MiB memory limit:
 
@@ -482,6 +489,7 @@ Parameters:
 | `ip_check_url` | No | Override default public IP detection URL. |
 | `ip_version` | No | `ipv4`, `ipv6`, or leave blank for automatic selection. |
 | `xor` | No | Specify XOR key; can override automatic generation behavior. |
+| `lifetime` | No | XOR key lifetime in seconds (`0` disables rotation, otherwise `60`-`2147483647`); omitted = daemon default on create, keep current value on update. |
 
 Response typically contains:
 
@@ -592,6 +600,9 @@ Options:
       --fwmark NUM         SO_MARK value for IP detection connections
                             Range: 0-255
                             Default: 2
+
+      --lifetime SEC       Default node lifetime in seconds (0 = disabled, >= 60)
+                            Default: 0
 
   -h, --help               Show help
 ```

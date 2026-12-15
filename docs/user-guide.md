@@ -164,6 +164,7 @@ ubus call tumgrd register '{
 - `ip_check_url`: Custom URL for IP detection
 - `ip_version`: Force IPv4 or IPv6
 - `xor`: XOR key for traffic obfuscation
+- `lifetime`: XOR key lifetime in seconds (`0` disables rotation, otherwise `60`-`2147483647`); omitted on create = daemon `--lifetime`, omitted on update = keep current value
 
 ### Viewing Node Status
 

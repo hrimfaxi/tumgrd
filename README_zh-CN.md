@@ -366,7 +366,13 @@ tumgr register -uid my-node-01 \
 -memlimit <bytes>
 -ip-check-url <url>
 -ip-version <ipv4|ipv6>
+-lifetime <seconds>
 ```
+
+`-lifetime` 是 XOR 密钥的寿命（秒）：`0` 表示不轮换，其余取值必须在
+`60` 到 `2147483647` 之间。新建节点时省略该选项会继承守护进程的
+`--lifetime`（默认 `0`）；更新节点时省略则保留原值。距上次成功应用超过该
+时长后，下一次 reconcile 会轮换密钥。
 
 例如设置 1 MiB 内存限制：
 
@@ -479,6 +485,7 @@ ubus call tumgrd register '{
 | `ip_check_url` | 否 | 覆盖默认公网 IP 检测 URL。 |
 | `ip_version` | 否 | `ipv4`、`ipv6`，或留空自动选择。 |
 | `xor` | 否 | 指定 XOR 密钥；可覆盖自动生成行为。 |
+| `lifetime` | 否 | XOR 密钥寿命（秒，`0` 表示不轮换，否则 `60`-`2147483647`）；省略时新建取守护进程默认值，更新保留原值。 |
 
 返回中通常包含：
 
@@ -589,6 +596,9 @@ Options:
       --fwmark NUM         IP 检测连接的 SO_MARK 值
                             范围：0-255
                             默认：2
+
+      --lifetime SEC       节点默认寿命（秒，0 表示禁用，>= 60）
+                            默认：0
 
   -h, --help               显示帮助
 ```
