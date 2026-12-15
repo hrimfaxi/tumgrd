@@ -35,11 +35,16 @@ struct tumgrd_ctx {
 /* IP 探测 HTTP 请求的 connect/send/recv 超时(秒) */
 #define TUMGRD_IPDETECT_TIMEOUT_S 5
 
-/* 子进程执行(tuctl_client/ktuctl)的 deadline(秒)：超时则强杀子进程组，本次 reconcile 记为失败 */
+/* 子进程执行(tuctl_client/ktuctl)的 deadline(秒)：超时则强杀子进程组，本次 reconcile 记为失败。
+ * 测试构建会在编译时改小（见 tests/CMakeLists.txt），否则测一次要等 90 秒 */
+#ifndef TUMGRD_SUBPROC_TIMEOUT_S
 #define TUMGRD_SUBPROC_TIMEOUT_S 90
+#endif
 
 /* deadline 到期后重新武装 alarm 的间隔(秒)：保证之后每个阻塞 syscall 都能被打断 */
+#ifndef TUMGRD_SUBPROC_TIMEOUT_RETRY_S
 #define TUMGRD_SUBPROC_TIMEOUT_RETRY_S 5
+#endif
 
 #define TUMGRD_STATUS_ACTIVE  "active"
 #define TUMGRD_STATUS_ERROR   "error"

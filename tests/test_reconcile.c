@@ -10,13 +10,16 @@
 #include "fake_http.h"
 #include "log.h"
 #include "reconcile.h"
+#include "runner.h"
 #include "tumgrd.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -46,6 +49,7 @@ static char  g_fail[512];
 static char  g_count[512];
 static char  g_ktuctl_fail[512];
 static char  g_chatty[512];
+static char  g_pidfile[512];
 static pid_t g_server = -1;
 
 /* 设备上不需要，但测试会在 /tmp 里留下一堆文件：逐个删掉再 rmdir */
@@ -83,6 +87,74 @@ static int write_exec(const char *path, const char *content) {
   chmod(path, 0755);
 
   return 0;
+}
+
+/* 读 /proc/<pid>/stat 的状态字符（R/S/Z/…）。
+ * 返回 1 = 存在（*state 是状态字符），0 = 文件不存在，-1 = 读不了/解析不出 */
+static int process_state(pid_t pid, char *state) {
+  char   path[64];
+  char   buf[512];
+  char  *end;
+  FILE  *f;
+  size_t n;
+
+  snprintf(path, sizeof(path), "/proc/%ld/stat", (long) pid);
+  f = fopen(path, "r");
+  if (!f) {
+    return errno == ENOENT ? 0 : -1;
+  }
+  n = fread(buf, 1, sizeof(buf) - 1, f);
+  fclose(f);
+  buf[n] = '\0';
+
+  end = strrchr(buf, ')');
+  if (!end || end[1] != ' ' || end[2] == '\0') {
+    return -1;
+  }
+  *state = end[2];
+  return 1;
+}
+
+/* 活着（僵尸不算）：孙进程被 kill 后等 init 回收期间就是僵尸。
+ * /proc 读不了时按"还活着"算，别让断言悄悄通过 */
+static int process_running(pid_t pid) {
+  char state = 0;
+  int  rc    = process_state(pid, &state);
+
+  if (rc < 0) {
+    return 1;
+  }
+  return rc > 0 && state != 'Z';
+}
+
+/* SIGKILL 是异步的：等一会儿再判定进程是否不再运行 */
+static int wait_process_gone(pid_t pid, int timeout_ms) {
+  int waited = 0;
+
+  while (waited < timeout_ms) {
+    if (!process_running(pid)) {
+      return 1;
+    }
+    usleep(20000);
+    waited += 20;
+  }
+  return !process_running(pid);
+}
+
+/* 直接子进程是本进程的孩子：runner 已经 waitpid 过的话，这里再等只会得到 ECHILD；
+ * 还挂在僵尸状态时 waitpid 会把它交出来（等于顺手替 runner 回收了），判失败 */
+static int child_reaped(pid_t pid) {
+  for (;;) {
+    pid_t rc = waitpid(pid, NULL, WNOHANG);
+
+    if (rc == -1) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return errno == ECHILD;
+    }
+    return 0; /* 0 = 还在跑，>0 = 我们收掉了它留下的僵尸 */
+  }
 }
 
 static int restart_server(const char *body) {
@@ -198,6 +270,9 @@ int main(void) {
 
   log_verbosity = -1;
 
+  /* 真的装上 SIGALRM 看门狗：不然超时路径永远走不到，卡住的假工具会把测试挂死 */
+  tumgrd_runner_install_watchdog();
+
   if (!mkdtemp(g_dir)) {
     perror("mkdtemp");
     return 1;
@@ -207,6 +282,7 @@ int main(void) {
   snprintf(g_count, sizeof(g_count), "%s/requests", g_dir);
   snprintf(g_ktuctl_fail, sizeof(g_ktuctl_fail), "%s/KTUCTL_FAIL", g_dir);
   snprintf(g_chatty, sizeof(g_chatty), "%s/CHATTY", g_dir);
+  snprintf(g_pidfile, sizeof(g_pidfile), "%s/HUNG_PID", g_dir);
   snprintf(dbpath, sizeof(dbpath), "%s/nodes.db", g_dir);
 
   {
@@ -248,6 +324,7 @@ int main(void) {
   setenv("TUMGRD_TEST_FAIL", g_fail, 1);
   setenv("TUMGRD_TEST_KTUCTL_FAIL", g_ktuctl_fail, 1);
   setenv("TUMGRD_TEST_CHATTY", g_chatty, 1);
+  setenv("TUMGRD_TEST_PIDFILE", g_pidfile, 1);
 
   /* 先把数据库建好再起假服务：早退时不会留下一个占着端口的子进程，
    * 同一个构建目录的下一次运行也就不会在 bind() 上失败 */
@@ -432,6 +509,87 @@ int main(void) {
   CHECK(get_node(&db, "a-v4", &out) == 0);
   CHECK(strcmp(out.status, TUMGRD_STATUS_ERROR) == 0);
   CHECK(strcmp(out.current_ip, "2001:4860:4860::8888") != 0);
+
+  printf("reconcile: the subprocess deadline kills a hung helper\n");
+  /* 卡住 30 秒的 tuctl_client：必须在测试构建的 deadline（2s）附近返回失败，子进程
+   * 连同它开的子进程都要被杀掉并回收 —— 单线程 daemon 不能在这里被锁住 */
+  if (restart_server("1.2.3.4\n") != 0) {
+    failures++;
+    goto out;
+  }
+  /* 只留 n9：别的节点在这一轮也会各自调一次（已经卡住的）tuctl_client，
+   * 那样量到的时间就不是"一个 deadline"了 */
+  {
+    struct tumgrd_node *list  = NULL;
+    size_t              count = 0;
+
+    if (tumgrd_db_list_nodes(&db, &list, &count) == 0) {
+      size_t i;
+
+      for (i = 0; i < count; i++) {
+        tumgrd_db_delete_node(&db, list[i].server_host, list[i].server_port, list[i].uid, list[i].ip_version);
+      }
+      tumgrd_db_free_nodes(list);
+    } else {
+      printf("  FAIL: cannot list nodes before the deadline scenario\n");
+      failures++;
+    }
+  }
+  add_node(&db, "n9", 1452, "ipv4", 0, "key-old-9", 0);
+  {
+    char tool[512];
+
+    snprintf(tool, sizeof(tool), "%s/tuctl_client", g_dir);
+    if (write_exec(tool, "#!/bin/sh\n"
+                         "echo $$ > \"$TUMGRD_TEST_PIDFILE\"\n"
+                         "sleep 30 &\n"
+                         "echo $! >> \"$TUMGRD_TEST_PIDFILE\"\n"
+                         "wait\n") != 0) {
+      failures++;
+      goto out;
+    }
+  }
+  log_reset();
+  {
+    struct timespec started, finished;
+    double          elapsed;
+    FILE           *f;
+
+    clock_gettime(CLOCK_MONOTONIC, &started);
+    CHECK(tumgrd_reconcile_all(&db, &cfg, false) == -1);
+    clock_gettime(CLOCK_MONOTONIC, &finished);
+    elapsed = (double) (finished.tv_sec - started.tv_sec) + (double) (finished.tv_nsec - started.tv_nsec) / 1e9;
+
+    /* 不能提前返回（子进程还在跑）也不能等它 30 秒自己退出 */
+    CHECK(elapsed >= 1.0);
+    CHECK(elapsed < 8.0);
+    CHECK(get_node(&db, "n9", &out) == 0);
+    CHECK(strcmp(out.status, TUMGRD_STATUS_ERROR) == 0);
+
+    f = fopen(g_pidfile, "r");
+    if (f) {
+      long child = 0, grandchild = 0;
+
+      if (fscanf(f, "%ld %ld", &child, &grandchild) != 2) {
+        child      = 0;
+        grandchild = 0;
+      }
+      fclose(f);
+      CHECK(child > 0);
+      CHECK(grandchild > 0);
+      if (child > 0) {
+        /* 直接子进程必须已经被 runner 回收：ECHILD 才算回收过 */
+        CHECK(child_reaped((pid_t) child));
+      }
+      if (grandchild > 0) {
+        /* 孙进程只能要求"不再运行"：它被 kill 后是僵尸、由 init 回收 */
+        CHECK(wait_process_gone((pid_t) grandchild, 1000));
+      }
+    } else {
+      printf("  FAIL: hung helper never wrote its pid\n");
+      failures++;
+    }
+  }
 
 out:
   if (db_open) {

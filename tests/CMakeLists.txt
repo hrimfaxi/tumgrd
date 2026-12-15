@@ -34,9 +34,13 @@ target_link_libraries(tumgrd_common PUBLIC SQLite::SQLite3)
 string(RANDOM LENGTH 4 ALPHABET 0123456789 _tumgrd_rand)
 math(EXPR TUMGRD_TEST_PORT "20000 + ${_tumgrd_rand} % 20000")
 message(STATUS "test ip-check port: ${TUMGRD_TEST_PORT}")
+# 子进程 deadline 同样在测试里缩到 2s（重试间隔 1s）：runner 的超时路径只有真的杀掉
+# 一个卡住的子进程才算被测到，默认的 90s 没法进测试
 target_compile_definitions(tumgrd_common PUBLIC
   "TUMGRD_DEFAULT_IP_CHECK_URL=\"http://127.0.0.1:${TUMGRD_TEST_PORT}/\""
   "TUMGRD_TEST_PORT=${TUMGRD_TEST_PORT}"
+  "TUMGRD_SUBPROC_TIMEOUT_S=2"
+  "TUMGRD_SUBPROC_TIMEOUT_RETRY_S=1"
 )
 
 add_library(tumgrd_ipdetect STATIC ${TUMGRD_SRC}/ipdetect.c)
@@ -72,6 +76,8 @@ add_test(NAME ipresponse COMMAND test_ipresponse)
 add_executable(test_reconcile test_reconcile.c)
 target_link_libraries(test_reconcile PRIVATE tumgrd_reconcile tumgrd_testutil)
 add_test(NAME reconcile COMMAND test_reconcile)
+# 超时用例本身会挂（看门狗坏了就会挂到睡 30s 的假工具自己退出，或者更久）
+set_tests_properties(reconcile PROPERTIES TIMEOUT 120)
 
 # tumgr status 的回归测试（假 ubus + 假 jsonfilter；缺 python3 时以 77 跳过）
 add_test(NAME tumgr_status
