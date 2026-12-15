@@ -607,6 +607,7 @@ static void net_event_cb(struct ubus_context *ctx, struct ubus_event_handler *ev
 
 static void startup_reconcile_timer_cb(struct uloop_timeout *t);
 static void periodic_reconcile_timer_cb(struct uloop_timeout *t);
+static void wan_event_timer_cb(struct uloop_timeout *t);
 
 int tumgrd_ubus_init(struct tumgrd_ctx *ctx) {
   int err;
@@ -653,6 +654,8 @@ int tumgrd_ubus_init(struct tumgrd_ctx *ctx) {
   ctx->periodic_reconcile_timer.cb = periodic_reconcile_timer_cb;
   uloop_timeout_set(&ctx->periodic_reconcile_timer, ctx->cfg.interval_sec * 1000);
 
+  ctx->wan_event_timer.cb = wan_event_timer_cb;
+
   return 0;
 }
 
@@ -672,6 +675,7 @@ void tumgrd_ubus_cleanup(struct tumgrd_ctx *ctx) {
 
   uloop_timeout_cancel(&ctx->startup_reconcile_timer);
   uloop_timeout_cancel(&ctx->periodic_reconcile_timer);
+  uloop_timeout_cancel(&ctx->wan_event_timer);
 
   if (ctx->ubus) {
     ubus_free(ctx->ubus);
@@ -722,14 +726,23 @@ static void net_event_cb(struct ubus_context *ctx, struct ubus_event_handler *ev
     }
 
     if (is_wan) {
-      log_info("[ubus] WAN interface %s up, force reconcile", ifname);
-      tumgrd_reconcile_all(&tctx->db, &tctx->cfg, true);
+      log_info("[ubus] WAN interface %s up, scheduling forced reconcile", ifname);
+      /* PPPoE 拨起来时 wan 和 wan6 两个逻辑接口会在几毫秒内各发一个 ifup，直接各跑一次
+       * 就会把每条隧道的远端和本地配置拆建两遍。这里按固定窗口合并：重复 set 会把
+       * uloop_timeout 往后推，最后只跑一次。 */
+      uloop_timeout_set(&tctx->wan_event_timer, TUMGRD_WAN_EVENT_COALESCE_MS);
     }
   }
 }
 
 static void startup_reconcile_timer_cb(struct uloop_timeout *t) {
   struct tumgrd_ctx *ctx = container_of(t, struct tumgrd_ctx, startup_reconcile_timer);
+
+  tumgrd_reconcile_all(&ctx->db, &ctx->cfg, true);
+}
+
+static void wan_event_timer_cb(struct uloop_timeout *t) {
+  struct tumgrd_ctx *ctx = container_of(t, struct tumgrd_ctx, wan_event_timer);
 
   tumgrd_reconcile_all(&ctx->db, &ctx->cfg, true);
 }

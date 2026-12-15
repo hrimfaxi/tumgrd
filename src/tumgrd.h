@@ -14,6 +14,7 @@ struct tumgrd_ctx {
   struct ubus_event_handler net_event_handler;
   struct uloop_timeout      startup_reconcile_timer;
   struct uloop_timeout      periodic_reconcile_timer;
+  struct uloop_timeout      wan_event_timer;
   bool                      net_event_registered;
   bool                      ubus_obj_added;
 };
@@ -27,6 +28,9 @@ struct tumgrd_ctx {
 #define TUMGRD_DEFAULT_IP_CHECK_PORT 80
 
 #define TUMGRD_IPDETECT_FWMARK 2
+
+/* WAN ifup 事件的合并窗口(毫秒)：PPPoE 起来时 wan/wan6 会连着各发一个 ifup */
+#define TUMGRD_WAN_EVENT_COALESCE_MS 1000
 
 /* IP 探测 HTTP 请求的 connect/send/recv 超时(秒) */
 #define TUMGRD_IPDETECT_TIMEOUT_S 5
