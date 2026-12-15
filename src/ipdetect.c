@@ -176,8 +176,8 @@ static int ip_family_from_version(const char *ip_version) {
   return 0;
 }
 
-static int extract_ip(const char *text, const char *ip_version, char *out, size_t out_len) {
-  char  buf[512];
+/* text 会被就地 trim，调用方传进来的是用完即弃的响应体缓冲 */
+static int extract_ip(char *text, const char *ip_version, char *out, size_t out_len) {
   char *p;
   int   family;
 
@@ -185,22 +185,21 @@ static int extract_ip(const char *text, const char *ip_version, char *out, size_
     return -1;
   }
 
-  copy_string(buf, sizeof(buf), text);
-  trim_inplace(buf);
+  trim_inplace(text);
 
   family = ip_family_from_version(ip_version);
 
   /*
    * 最常见情况：响应体本身就是一个 IP
    */
-  if (accept_ip(buf, family, out, out_len) == 0) {
+  if (accept_ip(text, family, out, out_len) == 0) {
     return 0;
   }
 
   /*
    * 容错：从文本里按空白/换行/引号/尖括号切 token 抽 IP
    */
-  p = buf;
+  p = text;
   while (*p) {
     char   token[128];
     size_t n = 0;
@@ -502,6 +501,10 @@ int ipdetect_check_url(const char *url) {
   return parse_url_host_path(url, host, sizeof(host), &port, path, sizeof(path));
 }
 
+/* HTTP 响应（header+body）缓冲尺寸；detect_public_ip 的 body 缓冲同尺寸，
+ * 这样 extract_ip 拿到的就是 http_get_with_mark 已经读到的全部 body */
+#define IPDETECT_RESPONSE_MAX 4096
+
 /**
  * 内部 HTTP GET 请求，打上 SO_MARK=2 绕过 xtp-rs。
  * 只支持 HTTP/1.0，端口由参数指定。
@@ -513,8 +516,8 @@ static int http_get_with_mark(const char *host, int port, const char *path, char
   struct addrinfo hints, *res, *rp;
   char            service[8];
   char            request[512];
-  char            response[4096] = {0};
-  size_t          total          = 0;
+  char            response[IPDETECT_RESPONSE_MAX] = {0};
+  size_t          total                           = 0;
   ssize_t         n;
   size_t          req_len, sent;
 
@@ -722,7 +725,7 @@ int detect_public_ip(const char *url, const char *ip_version, char *out, size_t 
 
   /* 使用内部 HTTP 请求 */
   {
-    char buf[512];
+    char buf[IPDETECT_RESPONSE_MAX];
     err = http_get_with_mark(host, port, path, buf, sizeof(buf));
     if (err == 0 && extract_ip(buf, ip_version, out, out_len) == 0) {
       return 0;

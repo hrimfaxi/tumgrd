@@ -90,6 +90,26 @@ int main(void) {
   /* 地址族不匹配 */
   probe("2001:4860:4860::8888\n", "ipv4", 0);
 
+  /* 大响应体：常见的 geo-IP 接口把地址放在几百字节之后，不能在 512 字节处就被截掉 */
+  {
+    char body[1024];
+
+    memset(body, 'x', 700);
+    snprintf(body + 700, sizeof(body) - 700, " {\"ip\":\"1.2.3.4\"}\n");
+    probe(body, "ipv4", 1);
+  }
+  /* 反过来：地址在前 512 字节内、后面的填充再长也要照常认出 */
+  {
+    char   body[1024];
+    size_t len;
+
+    snprintf(body, sizeof(body), "{\"ip\":\"1.2.3.4\",\"pad\":\"");
+    len = strlen(body);
+    memset(body + len, 'x', 700);
+    memcpy(body + len + 700, "\"}\n", 4);
+    probe(body, "ipv4", 1);
+  }
+
   printf("%s (%d failure(s))\n", failures ? "FAILED" : "ok", failures);
   return failures ? 1 : 0;
 }

@@ -20,7 +20,8 @@ pid_t fake_http_start(const char *body, int port, int *port_out, const char *cou
   int                one  = 1;
   int                fd   = socket(AF_INET, SOCK_STREAM, 0);
   pid_t              pid;
-  char               response[512];
+  /* 留出大响应体的空间：ipresponse 要测"地址在 512 字节之后"这类响应 */
+  char               response[4096];
   int                response_len;
 
   if (fd < 0) {
@@ -69,7 +70,18 @@ pid_t fake_http_start(const char *body, int port, int *port_out, const char *cou
         continue;
       }
       (void) !read(client, request, sizeof(request));
-      (void) !write(client, response, (size_t) response_len);
+      {
+        size_t sent = 0;
+
+        while (sent < (size_t) response_len) {
+          ssize_t n = write(client, response + sent, (size_t) response_len - sent);
+
+          if (n <= 0) {
+            break;
+          }
+          sent += (size_t) n;
+        }
+      }
       if (counter >= 0) {
         (void) !write(counter, "x", 1);
       }
