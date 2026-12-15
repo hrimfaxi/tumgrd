@@ -52,6 +52,12 @@ add_library(tumgrd_reconcile STATIC
 )
 target_link_libraries(tumgrd_reconcile PUBLIC tumgrd_ipdetect)
 
+# register 的合并/校验逻辑：ubus_if.c 没法在主机上跑（要 libubus），
+# 所以这部分抽成了 src/register.c，这里直接编进来测
+add_executable(test_register test_register.c ${TUMGRD_SRC}/register.c)
+target_link_libraries(test_register PRIVATE tumgrd_ipdetect)
+add_test(NAME register COMMAND test_register)
+
 add_library(tumgrd_testutil STATIC fake_http.c)
 target_include_directories(tumgrd_testutil PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 

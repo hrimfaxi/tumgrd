@@ -75,6 +75,7 @@ add_executable(tumgrd
   src/ipdetect.c
   src/ubus_if.c
   src/helper.c
+  src/register.c
 )
 
 target_include_directories(tumgrd PRIVATE

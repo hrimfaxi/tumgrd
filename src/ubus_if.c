@@ -4,43 +4,24 @@
 #include "log.h"
 
 #include "reconcile.h"
+#include "register.h"
 #include "runner.h"
 #include "tumgrd.h"
 
 #include <libubox/blobmsg_json.h>
 #include <libubox/utils.h>
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
 
-static int normalize_ip_version(const char *in, char *out, size_t out_len) {
-  if (!out || out_len == 0)
-    return -1;
-  out[0] = '\0';
-
-  if (!in || in[0] == '\0')
-    return 0;
-
-  if (streqcase(in, "4") || streqcase(in, "-4") || streqcase(in, "ipv4")) {
-    copy_string(out, out_len, "ipv4");
-    return 0;
-  }
-
-  if (streqcase(in, "6") || streqcase(in, "-6") || streqcase(in, "ipv6")) {
-    copy_string(out, out_len, "ipv6");
-    return 0;
-  }
-
-  return -1;
-}
-
 static int get_normalized_ip_version(struct blob_attr *attr, char *out, size_t out_len, const char *tag) {
   const char *raw = attr ? blobmsg_get_string(attr) : "";
 
-  if (normalize_ip_version(raw, out, out_len) != 0) {
+  if (tumgrd_normalize_ip_version(raw, out, out_len) != 0) {
     log_error("[%s] invalid ip_version: %s", tag ? tag : "ubus", raw);
     return -1;
   }
@@ -185,21 +166,24 @@ static const struct blobmsg_policy reg_policy[__REG_MAX] = {
 
 static int handle_register(struct ubus_context *ctx, struct ubus_object *obj, struct ubus_request_data *req, const char *method,
                            struct blob_attr *msg) {
-  struct blob_attr  *tb[__REG_MAX];
-  struct tumgrd_node node;
-  struct tumgrd_node old_node;
-  int                get_rc;
-  const char        *action;
-  int                err;
-  struct blob_buf    b            = {0};
-  bool               set_lifetime = false;
-  int64_t            lt_value     = 0;
+  struct blob_attr              *tb[__REG_MAX];
+  struct tumgrd_node             node;
+  struct tumgrd_node             old_node;
+  struct tumgrd_register_request r;
+  int                            get_rc;
+  int                            merge_rc;
+  const char                    *action;
+  int                            err;
+  struct blob_buf                b            = {0};
+  bool                           set_lifetime = false;
+  bool                           have_old     = false;
 
   (void) method;
   struct tumgrd_ctx *tctx = container_of(obj, struct tumgrd_ctx, ubus_obj);
 
   memset(&node, 0, sizeof(node));
   memset(&old_node, 0, sizeof(old_node));
+  memset(&r, 0, sizeof(r));
 
   blobmsg_parse(reg_policy, __REG_MAX, tb, blob_data(msg), blob_len(msg));
 
@@ -207,133 +191,63 @@ static int handle_register(struct ubus_context *ctx, struct ubus_object *obj, st
     return UBUS_STATUS_INVALID_ARGUMENT;
   }
 
-  const char *uid         = blobmsg_get_string(tb[REG_UID]);
-  const char *server_host = blobmsg_get_string(tb[REG_SERVER_HOST]);
-  int         server_port = (int) blobmsg_get_u32(tb[REG_SERVER_PORT]);
-  int         client_port = (int) blobmsg_get_u32(tb[REG_CLIENT_PORT]);
+  r.uid         = blobmsg_get_string(tb[REG_UID]);
+  r.server_host = blobmsg_get_string(tb[REG_SERVER_HOST]);
+  r.server_port = (int) blobmsg_get_u32(tb[REG_SERVER_PORT]);
+  r.client_port = (int) blobmsg_get_u32(tb[REG_CLIENT_PORT]);
+  r.psk         = blobmsg_get_string(tb[REG_PSK]);
 
-  if (!is_safe_id(uid)) {
-    log_error("[register] uid contains invalid characters: %s", uid);
-    return UBUS_STATUS_INVALID_ARGUMENT;
+  if (tb[REG_DESCRIPTION]) {
+    r.description = blobmsg_get_string(tb[REG_DESCRIPTION]);
+  }
+  if (tb[REG_CLIENT_COMMENT]) {
+    r.client_comment = blobmsg_get_string(tb[REG_CLIENT_COMMENT]);
+  }
+  if (tb[REG_MEMLIMIT]) {
+    uint32_t memlimit = blobmsg_get_u32(tb[REG_MEMLIMIT]);
+
+    /* ubus 给的是 u32：超出 int 范围的输入转成 int 会变负数，别让它被当成"清除上限" */
+    if (memlimit > INT_MAX) {
+      log_error("[register] memlimit out of range: %u", memlimit);
+      return UBUS_STATUS_INVALID_ARGUMENT;
+    }
+    r.has_memlimit = true;
+    r.memlimit     = (int) memlimit;
+  }
+  if (tb[REG_IP_CHECK_URL]) {
+    r.ip_check_url = blobmsg_get_string(tb[REG_IP_CHECK_URL]);
+  }
+  if (tb[REG_XOR_KEY]) {
+    r.xor_key = blobmsg_get_string(tb[REG_XOR_KEY]);
+  }
+  if (tb[REG_LIFETIME]) {
+    r.has_lifetime = true;
+    r.lifetime     = (int64_t) blobmsg_get_u32(tb[REG_LIFETIME]);
   }
 
-  if (!is_safe_id(server_host)) {
-    /* 控制字符会跑进日志和 tumgr 的表格（内嵌换行会破坏列对齐），主机名里也没有空格。
-     * 值本身就是不可信的，日志里不打印它，只记 uid（已通过 is_safe_id 校验） */
-    log_error("[register] server_host for uid=%s contains control characters or spaces", uid);
-    return UBUS_STATUS_INVALID_ARGUMENT;
-  }
-
-  if (server_port <= 0 || server_port > 65535) {
-    log_error("[register] invalid server_port: %d", server_port);
-    return UBUS_STATUS_INVALID_ARGUMENT;
-  }
-  if (client_port <= 0 || client_port > 65535) {
-    log_error("[register] invalid client_port: %d", client_port);
-    return UBUS_STATUS_INVALID_ARGUMENT;
-  }
-
+  /* ip_version 是节点主键的一部分，先归一化才能去库里找旧节点 */
   char ip_version[16];
   if (get_normalized_ip_version(tb[REG_IP_VERSION], ip_version, sizeof(ip_version), "register") != 0) {
     return UBUS_STATUS_INVALID_ARGUMENT;
   }
+  r.ip_version = ip_version;
 
-  get_rc = tumgrd_db_get_node(&tctx->db, server_host, server_port, uid, ip_version, &old_node);
-
+  get_rc = tumgrd_db_get_node(&tctx->db, r.server_host, r.server_port, r.uid, ip_version, &old_node);
   if (get_rc == 0) {
-    node   = old_node;
-    action = "updated";
-  } else if (get_rc == 1) {
-    int64_t now          = (int64_t) time(NULL);
-    action               = "created";
-    set_lifetime         = true;
-    node.lifetime        = tctx->cfg.default_lifetime;
-    node.last_applied_at = (now >= TUMGRD_MIN_SANE_TIME) ? now : 0;
-  } else {
+    have_old = true;
+  } else if (get_rc != 1) {
     return UBUS_STATUS_UNKNOWN_ERROR;
   }
 
-  snprintf(node.uid, sizeof(node.uid), "%s", uid);
-  snprintf(node.server_host, sizeof(node.server_host), "%s", server_host);
-  node.server_port = server_port;
-  node.client_port = client_port;
-  snprintf(node.psk, sizeof(node.psk), "%s", blobmsg_get_string(tb[REG_PSK]));
-
-  // 如果是创建且启用 XOR，生成随机密钥
-  if (strcmp(action, "created") == 0 && tctx->cfg.enable_xor) {
-    if (generate_random_hex_key(node.xor_key, sizeof(node.xor_key), 64) != 0) {
-      log_error("Failed to generate XOR key for node %s", node.uid);
-      return UBUS_STATUS_UNKNOWN_ERROR;
-    }
-    log_info("Generated XOR key for node %s", node.uid);
-  } else if (strcmp(action, "updated") == 0) {
-    // 更新时保留原有 XOR 密钥（已从 old_node 复制）
-    // 注意：node = old_node 已经复制了 xor_key
+  merge_rc = tumgrd_register_merge(&r, have_old ? &old_node : NULL, tctx->cfg.enable_xor, tctx->cfg.default_lifetime,
+                                   (int64_t) time(NULL), &node, &set_lifetime);
+  if (merge_rc == TUMGRD_REGISTER_INVALID) {
+    return UBUS_STATUS_INVALID_ARGUMENT;
   }
-
-  if (tb[REG_DESCRIPTION]) {
-    snprintf(node.description, sizeof(node.description), "%s", blobmsg_get_string(tb[REG_DESCRIPTION]));
+  if (merge_rc != TUMGRD_REGISTER_OK) {
+    return UBUS_STATUS_UNKNOWN_ERROR;
   }
-
-  if (tb[REG_CLIENT_COMMENT]) {
-    snprintf(node.client_comment, sizeof(node.client_comment), "%s", blobmsg_get_string(tb[REG_CLIENT_COMMENT]));
-  }
-
-  if (tb[REG_MEMLIMIT]) {
-    int val = (int) blobmsg_get_u32(tb[REG_MEMLIMIT]);
-    if (val > 0) {
-      node.has_memlimit = 1;
-      node.memlimit     = val;
-    } else {
-      node.has_memlimit = 0;
-      node.memlimit     = 0;
-    }
-  }
-
-  if (tb[REG_IP_CHECK_URL]) {
-    const char *url = blobmsg_get_string(tb[REG_IP_CHECK_URL]);
-
-    /* 存不下就会被截断成另一个 URL，检测永远失败 */
-    if (strlen(url) >= sizeof(node.ip_check_url)) {
-      log_error("[register] ip_check_url too long: %zu bytes (max %zu)", strlen(url), sizeof(node.ip_check_url) - 1);
-      return UBUS_STATUS_INVALID_ARGUMENT;
-    }
-    if (ipdetect_check_url(url) != 0) {
-      return UBUS_STATUS_INVALID_ARGUMENT;
-    }
-    snprintf(node.ip_check_url, sizeof(node.ip_check_url), "%s", url);
-  }
-
-  snprintf(node.ip_version, sizeof(node.ip_version), "%s", ip_version);
-
-  if (tb[REG_XOR_KEY]) {
-    const char *xor_val = blobmsg_get_string(tb[REG_XOR_KEY]);
-    if (!is_safe_id(xor_val)) {
-      log_error("[register] xor_key contains invalid characters");
-      return UBUS_STATUS_INVALID_ARGUMENT;
-    }
-    if (node.rotation_state != TUMGRD_ROTATION_NONE) {
-      log_error("[register] cannot override xor while rotation is in progress uid=%s rotation_state=%d", node.uid,
-                node.rotation_state);
-      return UBUS_STATUS_INVALID_ARGUMENT;
-    }
-    log_info("Override XOR key for node %s", node.uid);
-    snprintf(node.xor_key, sizeof(node.xor_key), "%s", xor_val);
-  }
-
-  if (tb[REG_LIFETIME]) {
-    set_lifetime = true;
-    lt_value     = (int64_t) blobmsg_get_u32(tb[REG_LIFETIME]);
-    if (lt_value != 0 && lt_value < TUMGRD_LIFETIME_MIN) {
-      log_error("[register] lifetime must be 0 (disabled) or >= %d: %lld", TUMGRD_LIFETIME_MIN, (long long) lt_value);
-      return UBUS_STATUS_INVALID_ARGUMENT;
-    }
-    if (lt_value > TUMGRD_LIFETIME_MAX) {
-      log_error("[register] lifetime too large (max %d): %lld", TUMGRD_LIFETIME_MAX, (long long) lt_value);
-      return UBUS_STATUS_INVALID_ARGUMENT;
-    }
-    node.lifetime = lt_value;
-  }
+  action = have_old ? "updated" : "created";
 
   err = tumgrd_db_upsert_node(&tctx->db, &node, set_lifetime);
   if (err != 0) {
