@@ -3,8 +3,8 @@
 
 按 argv[0] 的 basename 分派：
   ubus        —— 打印 $TUMGRD_FAKE_STATUS 指向的 JSON（只模拟 `call tumgrd status`）
-  jsonfilter  —— 从 stdin 读 JSON，支持 tumgr 用到的两种表达式：
-                 @.nodes[*].<field> 与 @.nodes[<n>].<field>
+  jsonfilter  —— 从 stdin 读 JSON，支持 tumgr 用到的表达式与 -e / -t：
+                 @.nodes[*].<field>、@.nodes[<n>].<field> 与顶层 @.<field>
 
 jsonfilter 的退出码照真机核对（OpenWrt 25.12.6）：
   单个表达式匹配到部分节点 → 0（例如 @.nodes[*].a 里有节点没有 a）
@@ -32,25 +32,58 @@ if role == "ubus":
     sys.stdout.write("\n")
     sys.exit(0)
 
-expressions = []
+queries = []
 args = sys.argv[1:]
 index = 0
 while index < len(args):
-    if args[index] == "-e" and index + 1 < len(args):
-        expressions.append(args[index + 1])
+    if args[index] in ("-e", "-t") and index + 1 < len(args):
+        queries.append((args[index], args[index + 1]))
         index += 2
     else:
         index += 1
+
+
+def json_type(value):
+    """jsonfilter -t 的类型名（真机上整数是 int，不是 integer）"""
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "double"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return "unknown"
+
+
+def emit(mode, value):
+    if mode == "-t":
+        print(json_type(value))
+    elif isinstance(value, str):
+        print(value)
+    else:
+        print(json.dumps(value))
+
 
 document = json.load(sys.stdin)
 nodes = document.get("nodes", [])
 any_expression_missed = False
 
-for expression in expressions:
+for mode, expression in queries:
     hits = 0
 
+    top = re.fullmatch(r"@\.(\w+)", expression)
     wildcard = re.fullmatch(r"@\.nodes\[\*\]\.(\w+)", expression)
-    if wildcard:
+    if top:
+        # 真机上字段为 null 时表达式不命中（exit 1），这里保持一致
+        if top.group(1) in document and document[top.group(1)] is not None:
+            emit(mode, document[top.group(1)])
+            hits += 1
+    elif wildcard:
         for node in nodes:
             if wildcard.group(1) in node:
                 print(node[wildcard.group(1)])
@@ -62,7 +95,7 @@ for expression in expressions:
             sys.exit(2)
         node_index, field = int(single.group(1)), single.group(2)
         if node_index < len(nodes) and field in nodes[node_index]:
-            print(nodes[node_index][field])
+            emit(mode, nodes[node_index][field])
             hits += 1
 
     if hits == 0:

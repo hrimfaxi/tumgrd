@@ -392,11 +392,26 @@ cmd_status() {
   payload="{}"
 
   if [ "$json_output" = "true" ]; then
-    ubus_call status "$payload"
+    ubus_call status "$payload" || err "ubus call failed"
     return
   fi
 
-  json="$(ubus_call status "$payload")"
+  json="$(ubus_call status "$payload")" || err "ubus call failed"
+
+  # 回复解析不了（jsonfilter 不在、回复不是 JSON）时所有列文件都是空的，看起来
+  # 和"节点列表为空"一模一样：先确认表达式能命中，再确认它报的是成功，
+  # 否则 {"status":"error","message":...} 这种不含 nodes 的回复也会被画成空表
+  reply_status="$(printf '%s\n' "$json" | jsonfilter -e '@.status')" ||
+    err "jsonfilter failed on the status reply"
+  [ "$reply_status" = "ok" ] || err "daemon returned status: ${reply_status:-<missing>}"
+
+  # status 是 ok 也不代表结构完整：缺 nodes、nodes 为 null、nodes 不是数组时，
+  # 后面按列取值全空，看起来又变成"没有节点"。用 jsonfilter -t 直接查类型
+  # （数组 → array，字符串/对象/null/缺失都不是），别去猜 -e 的输出格式：
+  # 一个内容形如 "[]" 的普通字符串在 -e 下也会以 [ 开头。
+  nodes_type="$(printf '%s\n' "$json" | jsonfilter -t '@.nodes')" ||
+    err "status reply has no nodes array"
+  [ "$nodes_type" = "array" ] || err "status reply has no nodes array"
 
   if [ -n "$NO_COLOR" ] && [ "$NO_COLOR" != "0" ]; then
     C_GREEN=""

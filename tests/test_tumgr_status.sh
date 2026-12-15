@@ -2,7 +2,7 @@
 # tumgr status 的回归测试：用假 ubus + 假 jsonfilter 喂固定的 status 回复。
 #
 # 覆盖：正常表格、值里含换行导致列错位时的回退、旧版 tumgrd 缺字段时的回退、
-# -json 原样透传。每个表格场景都按 UID 精确核对端点列（host / server_port /
+# -json 原样透传、ubus 调用失败与 jsonfilter 缺失时不再假装"没有节点"。每个表格场景都按 UID 精确核对端点列（host / server_port /
 # client_port），这样"行列串位"一定会被抓到。
 #
 #   sh tests/test_tumgr_status.sh <path to tumgr>
@@ -108,7 +108,7 @@ fi
 echo "tumgr status: normal"
 run_status
 [ "$(rows)" -eq 3 ] || fail "应有 3 行，实际 $(rows)"
-[ "$calls" -eq 12 ] || fail "快路径应只调 12 次 jsonfilter，实际 $calls"
+[ "$calls" -eq 14 ] || fail "快路径应只调 14 次 jsonfilter，实际 $calls"
 expect_endpoint n1 a.example 14801 1441
 expect_endpoint n2 b.example 14802 1442
 expect_endpoint n3 c.example 14803 1443
@@ -131,7 +131,7 @@ run_status
 expect_endpoint n1 a2.example 14811 1451
 expect_endpoint n2 evilhost.example 14812 1452 # 换行被去掉，而不是多出一行
 expect_endpoint n3 c2.example 14813 1453      # 后面的行没有被串进来
-[ "$calls" -gt 12 ] || fail "值里有换行时应走逐节点回退，实际 $calls 次"
+[ "$calls" -gt 14 ] || fail "值里有换行时应走逐节点回退，实际 $calls 次"
 
 # ------------------------------------------------ 旧版 tumgrd 缺可选字段
 {
@@ -152,7 +152,43 @@ expect_endpoint n2 b3.example 14822 1462
 expect_endpoint n3 c3.example 14823 1463
 [ "$(row_col n2 5)" = "0" ] || fail "缺 memlimit 应显示 0，实际 '$(row_col n2 5)'"
 [ "$(row_col n2 6)" = "-" ] || fail "缺 ip_version 应显示 -，实际 '$(row_col n2 6)'"
-[ "$calls" -gt 12 ] || fail "缺字段时应走逐节点回退，实际 $calls 次"
+[ "$calls" -gt 14 ] || fail "缺字段时应走逐节点回退，实际 $calls 次"
+
+# ----------------------------------------------------------- 空节点列表（正常）
+{
+  printf '{"status":"ok","count":0,"nodes":[]}\n'
+} >"$TUMGRD_FAKE_STATUS"
+
+echo "tumgr status: no nodes"
+run_status
+[ "$(rows)" -eq 0 ] || fail "空库时不应有数据行，实际 $(rows)"
+printf '%s\n' "$out" | grep -q "UID" || fail "空库时仍应打印表头"
+
+# --------------------------------------------- 回复里 status 不是 ok（业务失败）
+{
+  printf '{"status":"error","message":"database unavailable"}\n'
+} >"$TUMGRD_FAKE_STATUS"
+
+echo "tumgr status: daemon reports an error status"
+out="$("$tumgr" status 2>&1)"
+rc=$?
+[ "$rc" -eq 2 ] || fail "status=error 时应以 2 退出，实际 $rc"
+printf '%s\n' "$out" | grep -q "status" || fail "status=error 时应报错，实际输出: $out"
+printf '%s\n' "$out" | grep -q "UID" && fail "status=error 时不应打印表头"
+
+# ---------------------------------------- 回复结构不完整（ok 但没有合法的 nodes）
+for bad in '{"status":"ok","count":3}' '{"status":"ok","count":0,"nodes":null}' \
+  '{"status":"ok","count":0,"nodes":{}}' '{"status":"ok","count":0,"nodes":"x"}' \
+  '{"status":"ok","count":0,"nodes":"[]"}' '{"status":"ok","count":0,"nodes":"[broken"}'; do
+  echo "tumgr status: malformed reply $bad"
+  printf '%s\n' "$bad" >"$TUMGRD_FAKE_STATUS"
+
+  out="$("$tumgr" status 2>&1)"
+  rc=$?
+  [ "$rc" -eq 2 ] || fail "nodes 不合法时应以 2 退出，实际 $rc"
+  printf '%s\n' "$out" | grep -q "nodes" || fail "nodes 不合法时应报错，实际输出: $out"
+  printf '%s\n' "$out" | grep -q "UID" && fail "nodes 不合法时不应打印表头"
+done
 
 # ------------------------------------------------------------ -json 直通
 # 用文件 + cmp 比较：既不看命令替换（会吞末尾换行），也能发现丢节点或混入诊断文本
@@ -162,6 +198,41 @@ ubus call tumgrd status '{}' >"$tmp/ubus.json" 2>"$tmp/ubus.err"
 cmp -s "$tmp/ubus.json" "$tmp/tumgr.json" || fail "-json 输出与 ubus 回复不是逐字节一致"
 [ -s "$tmp/tumgr.err" ] && fail "-json 不应向 stderr 写东西"
 [ -s "$tmp/ubus.json" ] || fail "假 ubus 没有输出，比较无意义"
+
+# ------------------------------------------- ubus 调用失败（daemon 没在跑）
+echo "tumgr status: ubus call fails"
+mkdir -p "$tmp/fail-bin"
+ln -s "$tmp/bin/_fake_tumgrd" "$tmp/fail-bin/jsonfilter"
+cat >"$tmp/fail-bin/ubus" <<'EOF'
+#!/bin/sh
+echo "Command failed: Not found" >&2
+exit 1
+EOF
+chmod +x "$tmp/fail-bin/ubus"
+
+out="$(PATH="$tmp/fail-bin:$PATH" "$tumgr" status 2>&1)"
+rc=$?
+[ "$rc" -eq 2 ] || fail "ubus 失败时应以 2 退出，实际 $rc"
+printf '%s\n' "$out" | grep -q "ubus call failed" || fail "ubus 失败时应报错，实际输出: $out"
+printf '%s\n' "$out" | grep -q "UID" && fail "ubus 失败时不应打印表头"
+
+# ------------------------------------------------------------ jsonfilter 缺失
+echo "tumgr status: jsonfilter missing"
+mkdir -p "$tmp/nojf-bin"
+ln -s "$tmp/bin/_fake_tumgrd" "$tmp/nojf-bin/ubus"
+# 不能靠"宿主机上恰好没有 jsonfilter"：直接放一个调用即 127 的同名命令，
+# 这样无论开发机装没装 jsonfilter，测的都是"命令不可用"这条路径
+cat >"$tmp/nojf-bin/jsonfilter" <<'EOF'
+#!/bin/sh
+exit 127
+EOF
+chmod +x "$tmp/nojf-bin/jsonfilter"
+
+out="$(PATH="$tmp/nojf-bin:$PATH" "$tumgr" status 2>&1)"
+rc=$?
+[ "$rc" -eq 2 ] || fail "jsonfilter 缺失时应以 2 退出，实际 $rc"
+printf '%s\n' "$out" | grep -q "jsonfilter" || fail "jsonfilter 缺失时应报错，实际输出: $out"
+printf '%s\n' "$out" | grep -q "UID" && fail "jsonfilter 缺失时不应打印表头"
 
 if [ "$failures" -eq 0 ]; then
   echo "ok (0 failure(s))"
