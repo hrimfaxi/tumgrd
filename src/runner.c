@@ -673,7 +673,8 @@ int tumgrd_runner_server_add(const struct tumgrd_node *node, const struct tumgrd
     try2(asprintf(&script, "server-add uid %s port %d address @client_ip@%s%s\n", node->uid, node->client_port, xor_suffix,
                   comment_suffix),
          "asprintf");
-    log_trimmed("[runner] server add stdin (client_ip placeholder)", script);
+    log_info("[runner] server add stdin (client_ip placeholder): uid=%s port=%d xor=%s", node->uid, node->client_port,
+             node->xor_key[0] != '\0' ? "enabled" : "disabled");
     if (run_tuctl_script(node, script, "server updated:") == 0) {
       TUMGRD_FREE(script);
       return 0;
@@ -693,7 +694,8 @@ int tumgrd_runner_server_add(const struct tumgrd_node *node, const struct tumgrd
   try2(asprintf(&script, "server-add uid %s port %d address %s%s%s\n", node->uid, node->client_port, current_ip, xor_suffix,
                 comment_suffix),
        "asprintf");
-  log_trimmed("[runner] server add stdin (detected ip)", script);
+  log_info("[runner] server add stdin (detected ip): uid=%s port=%d xor=%s", node->uid, node->client_port,
+           node->xor_key[0] != '\0' ? "enabled" : "disabled");
   try2(run_tuctl_script(node, script, "server updated:"));
   err = 0;
 
