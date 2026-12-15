@@ -522,6 +522,8 @@ static void net_event_cb(struct ubus_context *ctx, struct ubus_event_handler *ev
 static void startup_reconcile_timer_cb(struct uloop_timeout *t);
 static void periodic_reconcile_timer_cb(struct uloop_timeout *t);
 static void wan_event_timer_cb(struct uloop_timeout *t);
+static void reconcile_step_timer_cb(struct uloop_timeout *t);
+static void async_reconcile_start(struct tumgrd_ctx *ctx, bool force);
 
 int tumgrd_ubus_init(struct tumgrd_ctx *ctx) {
   int err;
@@ -570,6 +572,8 @@ int tumgrd_ubus_init(struct tumgrd_ctx *ctx) {
 
   ctx->wan_event_timer.cb = wan_event_timer_cb;
 
+  ctx->reconcile_step_timer.cb = reconcile_step_timer_cb;
+
   return 0;
 }
 
@@ -590,6 +594,9 @@ void tumgrd_ubus_cleanup(struct tumgrd_ctx *ctx) {
   uloop_timeout_cancel(&ctx->startup_reconcile_timer);
   uloop_timeout_cancel(&ctx->periodic_reconcile_timer);
   uloop_timeout_cancel(&ctx->wan_event_timer);
+  uloop_timeout_cancel(&ctx->reconcile_step_timer);
+  tumgrd_reconcile_round_free(&ctx->async_round);
+  ctx->async_round_active = false;
 
   if (ctx->ubus) {
     ubus_free(ctx->ubus);
@@ -641,6 +648,11 @@ static void net_event_cb(struct ubus_context *ctx, struct ubus_event_handler *ev
 
     if (is_wan) {
       log_info("[ubus] WAN interface %s up, scheduling forced reconcile", ifname);
+      /* 正在跑的轮次里那份共享探测结果（round->probe）是 WAN 起来之前的地址，
+       * 丢掉它，剩下的节点重新探测，不要拿旧地址去配置 */
+      if (tctx->async_round_active) {
+        memset(&tctx->async_round.probe, 0, sizeof(tctx->async_round.probe));
+      }
       /* PPPoE 拨起来时 wan 和 wan6 两个逻辑接口会在几毫秒内各发一个 ifup，直接各跑一次
        * 就会把每条隧道的远端和本地配置拆建两遍。这里按固定窗口合并：重复 set 会把
        * uloop_timeout 往后推，最后只跑一次。 */
@@ -649,22 +661,79 @@ static void net_event_cb(struct ubus_context *ctx, struct ubus_event_handler *ev
   }
 }
 
+/*
+ * 后台 reconcile 分批跑：一轮里每个节点跑完就回到事件循环，ubus 请求（status、
+ * register…）才能插进来。否则一个卡住的 helper（最坏 90s）会把整个管理面冻住，
+ * 正好是出故障、最需要 tumgr status 的时候。
+ */
+static void async_reconcile_start(struct tumgrd_ctx *ctx, bool force) {
+  if (ctx->async_round_active) {
+    /* 已经有一轮在跑。强制请求（WAN ifup、启动）记下来，当前轮结束后补跑一轮；
+     * 周期 tick（force=false）不排队：否则当一轮比 interval 还长时（WAN 不稳、每个
+     * 节点都撞 deadline），每轮结束都会立刻开始下一轮，变成永不停歇地调外部工具。 */
+    if (force) {
+      ctx->async_round_again = true;
+    }
+    return;
+  }
+
+  if (tumgrd_reconcile_round_start(&ctx->db, &ctx->async_round, force) != 0) {
+    return;
+  }
+
+  ctx->async_round_active = true;
+  uloop_timeout_set(&ctx->reconcile_step_timer, 0);
+}
+
+static void reconcile_step_timer_cb(struct uloop_timeout *t) {
+  struct tumgrd_ctx *ctx = container_of(t, struct tumgrd_ctx, reconcile_step_timer);
+
+  if (tumgrd_reconcile_round_step(&ctx->db, &ctx->cfg, &ctx->async_round) > 0) {
+    /* 还有节点：让出事件循环，下一次 uloop 再跑下一个。
+     * 这里不能用 0：libubox 的 uloop_process_timeouts() 在一个循环里把所有已到期
+     * 的定时器连着跑完（时间只在进循环时取一次，比较精度是毫秒），0 毫秒的定时器
+     * 会立刻在同一批里再次到期，等于没让出；1 毫秒才保证先回到 fd 事件那一轮。 */
+    uloop_timeout_set(t, 1);
+    return;
+  }
+
+  if (ctx->async_round.failed != 0) {
+    log_error("[reconcile] reconcile_all done with failures=%d", ctx->async_round.failed);
+  } else {
+    log_info("[reconcile] reconcile_all done");
+  }
+
+  tumgrd_reconcile_round_free(&ctx->async_round);
+  ctx->async_round_active = false;
+
+  /* 一轮跑完重新给周期定时器计时。周期 tick 有可能在某个阻塞的 helper 期间就已经
+   * 到期，只是回调一直没机会执行：不重排的话它会在轮次结束的瞬间立刻开始下一轮，
+   * 恢复间隔就没了（单节点、helper 每次都撞 deadline 时最明显）。uloop_timeout_set
+   * 会先取消已挂起的定时器，所以这里也顺带把那个过期的 tick 吃掉。 */
+  uloop_timeout_set(&ctx->periodic_reconcile_timer, ctx->cfg.interval_sec * 1000);
+
+  if (ctx->async_round_again) {
+    ctx->async_round_again = false;
+    async_reconcile_start(ctx, true);
+  }
+}
+
 static void startup_reconcile_timer_cb(struct uloop_timeout *t) {
   struct tumgrd_ctx *ctx = container_of(t, struct tumgrd_ctx, startup_reconcile_timer);
 
-  tumgrd_reconcile_all(&ctx->db, &ctx->cfg, true);
+  async_reconcile_start(ctx, true);
 }
 
 static void wan_event_timer_cb(struct uloop_timeout *t) {
   struct tumgrd_ctx *ctx = container_of(t, struct tumgrd_ctx, wan_event_timer);
 
-  tumgrd_reconcile_all(&ctx->db, &ctx->cfg, true);
+  async_reconcile_start(ctx, true);
 }
 
 static void periodic_reconcile_timer_cb(struct uloop_timeout *t) {
   struct tumgrd_ctx *ctx = container_of(t, struct tumgrd_ctx, periodic_reconcile_timer);
 
-  tumgrd_reconcile_all(&ctx->db, &ctx->cfg, false);
+  async_reconcile_start(ctx, false);
   uloop_timeout_set(&ctx->periodic_reconcile_timer, ctx->cfg.interval_sec * 1000);
 }
 

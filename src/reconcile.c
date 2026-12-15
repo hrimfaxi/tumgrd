@@ -32,14 +32,6 @@ static int mark_runtime(struct tumgrd_db *db, const struct tumgrd_node *node, co
                                   ts);
 }
 
-/* 一轮 reconcile 内共用的公网地址：默认 URL 的节点只探测一次。自动模式（ip_version
- * 为空）单独占一槽 —— 它可能取到 v6 地址，不能和显式 ipv4 的节点共用，否则先跑的
- * 自动节点会把 v6 地址塞给后面的 v4 节点。自定义 ip_check_url 的节点各自探测。 */
-struct round_ip {
-  char ip[3][64];
-  int  state[3]; /* 0 = 还没探测过，1 = 有结果，-1 = 探测失败 */
-};
-
 static int detect_ip_for_node(struct round_ip *round, const struct tumgrd_node *node, char *out, size_t out_len) {
   const char *url = pick_ip_check_url(node);
   int         slot;
@@ -274,38 +266,94 @@ err_cleanup:
   return err;
 }
 
-int tumgrd_reconcile_all(struct tumgrd_db *db, const struct tumgrd_config *cfg, bool force) {
-  struct round_ip     round = {0};
+int tumgrd_reconcile_round_start(struct tumgrd_db *db, struct tumgrd_reconcile_round *round, bool force) {
   struct tumgrd_node *nodes = NULL;
   size_t              count = 0;
-  size_t              i;
-  int                 err;
-  int                 failed = 0;
+
+  if (!db || !round) {
+    return -1;
+  }
+
+  tumgrd_reconcile_round_free(round);
+
+  if (tumgrd_db_list_nodes(db, &nodes, &count) != 0) {
+    log_error("[reconcile] list nodes failed");
+    return -1;
+  }
+
+  round->nodes  = nodes;
+  round->count  = count;
+  round->index  = 0;
+  round->failed = 0;
+  round->force  = force;
+
+  log_info("[reconcile] establishing tuctl: reconcile_all count=%zu force=%d", count, force ? 1 : 0);
+  return 0;
+}
+
+int tumgrd_reconcile_round_step(struct tumgrd_db *db, const struct tumgrd_config *cfg, struct tumgrd_reconcile_round *round) {
+  struct tumgrd_node *snapshot;
+  struct tumgrd_node  fresh;
+  int                 get_rc;
+
+  if (!round || round->index >= round->count) {
+    return 0;
+  }
+
+  snapshot = &round->nodes[round->index];
+
+  /* 分批执行时两次 step 之间会处理 ubus 请求（register/deregister/refresh），
+   * 快照里的节点可能已经变了：按快照的主键重新读一次库，被删掉的就跳过，
+   * 还在的就用最新值去跑，绝不拿过期配置应用到已经不存在或已经改过的节点上。 */
+  get_rc = tumgrd_db_get_node(db, snapshot->server_host, snapshot->server_port, snapshot->uid, snapshot->ip_version, &fresh);
+  if (get_rc == 1) {
+    log_info("[reconcile] skip uid=%s: node was deleted during the round", snapshot->uid);
+  } else if (get_rc != 0) {
+    log_error("[reconcile] failed to reload uid=%s from db", snapshot->uid);
+    round->failed++;
+  } else if (tumgrd_reconcile_one(db, cfg, &fresh, round->force, &round->probe) != 0) {
+    round->failed++;
+  }
+
+  round->index++;
+
+  return round->index < round->count ? 1 : 0;
+}
+
+void tumgrd_reconcile_round_free(struct tumgrd_reconcile_round *round) {
+  if (!round) {
+    return;
+  }
+  if (round->nodes) {
+    tumgrd_db_free_nodes(round->nodes);
+  }
+  memset(round, 0, sizeof(*round));
+}
+
+int tumgrd_reconcile_all(struct tumgrd_db *db, const struct tumgrd_config *cfg, bool force) {
+  struct tumgrd_reconcile_round round = {0};
+  int                           err;
 
   if (!db) {
     return -1;
   }
 
-  try2(tumgrd_db_list_nodes(db, &nodes, &count), "[reconcile] list nodes failed");
-  log_info("[reconcile] establishing tuctl: reconcile_all count=%zu force=%d", count, force ? 1 : 0);
-
-  for (i = 0; i < count; i++) {
-    if (tumgrd_reconcile_one(db, cfg, &nodes[i], force, &round)) {
-      failed++;
-    }
+  if (tumgrd_reconcile_round_start(db, &round, force) != 0) {
+    return -1;
   }
 
-  if (failed != 0) {
-    log_error("[reconcile] reconcile_all done with failures=%d", failed);
+  while (tumgrd_reconcile_round_step(db, cfg, &round) > 0) {
+  }
+
+  if (round.failed != 0) {
+    log_error("[reconcile] reconcile_all done with failures=%d", round.failed);
     err = -1;
-    goto err_cleanup;
+  } else {
+    log_info("[reconcile] reconcile_all done");
+    err = 0;
   }
 
-  log_info("[reconcile] reconcile_all done");
-  err = 0;
-
-err_cleanup:
-  tumgrd_db_free_nodes(nodes);
+  tumgrd_reconcile_round_free(&round);
   return err;
 }
 

@@ -204,6 +204,7 @@ err_cleanup:
   uloop_timeout_cancel(&ctx.startup_reconcile_timer);
   uloop_timeout_cancel(&ctx.periodic_reconcile_timer);
   uloop_timeout_cancel(&ctx.wan_event_timer);
+  uloop_timeout_cancel(&ctx.reconcile_step_timer);
 
   if (db_opened) {
     tumgrd_db_close(&ctx.db);

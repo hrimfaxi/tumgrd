@@ -2,6 +2,7 @@
 #define TUMGRD_H
 
 #include "db.h"
+#include "reconcile.h"
 
 #include <libubus.h>
 #include <stdbool.h>
@@ -15,8 +16,13 @@ struct tumgrd_ctx {
   struct uloop_timeout      startup_reconcile_timer;
   struct uloop_timeout      periodic_reconcile_timer;
   struct uloop_timeout      wan_event_timer;
-  bool                      net_event_registered;
-  bool                      ubus_obj_added;
+  struct uloop_timeout      reconcile_step_timer;
+  /* 后台 reconcile 的分批进度：一个事件循环只跑一个节点 */
+  struct tumgrd_reconcile_round async_round;
+  bool                          async_round_active;
+  bool                          async_round_again;
+  bool                          net_event_registered;
+  bool                          ubus_obj_added;
 };
 
 #define TUMGRD_DB_PATH "/lib/tumgrd/tumgrd.db"

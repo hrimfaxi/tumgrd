@@ -259,6 +259,22 @@ static int get_node(struct tumgrd_db *db, const char *uid, struct tumgrd_node *o
   return tumgrd_db_get_node(db, KEY, PORT, uid, "ipv4", out);
 }
 
+static void delete_all_nodes(struct tumgrd_db *db) {
+  struct tumgrd_node *list  = NULL;
+  size_t              count = 0;
+  size_t              i;
+
+  if (tumgrd_db_list_nodes(db, &list, &count) != 0) {
+    printf("  FAIL: cannot list nodes\n");
+    failures++;
+    return;
+  }
+  for (i = 0; i < count; i++) {
+    CHECK(tumgrd_db_delete_node(db, list[i].server_host, list[i].server_port, list[i].uid, list[i].ip_version) == 0);
+  }
+  tumgrd_db_free_nodes(list);
+}
+
 int main(void) {
   struct tumgrd_db     db;
   struct tumgrd_config cfg = {0};
@@ -493,6 +509,81 @@ int main(void) {
   CHECK(log_line_has("server-add", "key-old-7"));
   unlink(g_chatty);
 
+  printf("reconcile: the incremental round yields one node per step\n");
+  /* 后台 reconcile 用的就是这一套：每步只跑一个节点，中间把控制权还给事件循环 */
+  add_node(&db, "s1", 1453, "ipv4", 0, "key-s1", 0);
+  add_node(&db, "s2", 1454, "ipv4", 0, "key-s2", 0);
+  {
+    struct tumgrd_reconcile_round round = {0};
+
+    CHECK(tumgrd_reconcile_round_start(&db, &round, true) == 0);
+    CHECK(round.count >= 2);
+    /* 第一步只处理第一个节点 */
+    CHECK(tumgrd_reconcile_round_step(&db, &cfg, &round) == 1);
+    CHECK(round.index == 1);
+    while (tumgrd_reconcile_round_step(&db, &cfg, &round) > 0) {
+    }
+    CHECK(round.index == round.count);
+    CHECK(round.failed == 0);
+    CHECK(get_node(&db, "s1", &out) == 0);
+    CHECK(strcmp(out.status, TUMGRD_STATUS_ACTIVE) == 0);
+    CHECK(get_node(&db, "s2", &out) == 0);
+    CHECK(strcmp(out.status, TUMGRD_STATUS_ACTIVE) == 0);
+    tumgrd_reconcile_round_free(&round);
+    CHECK(round.nodes == NULL && round.count == 0);
+  }
+
+  printf("reconcile: a node deleted mid-round is skipped\n");
+  /* 两次 step 之间事件循环会处理 ubus 请求：删掉一个还没轮到的节点后，那一轮不能
+   * 再拿着过期快照去调它的 helper */
+  delete_all_nodes(&db);
+  add_node(&db, "d1", 1455, "ipv4", 0, "key-d1", 0);
+  add_node(&db, "d2", 1456, "ipv4", 0, "key-d2", 0);
+  {
+    struct tumgrd_reconcile_round round = {0};
+
+    log_reset();
+    CHECK(tumgrd_reconcile_round_start(&db, &round, true) == 0);
+    CHECK(round.count == 2);
+    CHECK(tumgrd_reconcile_round_step(&db, &cfg, &round) == 1);
+    CHECK(log_line_has("server-add", "uid d1"));
+
+    CHECK(tumgrd_db_delete_node(&db, KEY, PORT, "d2", "ipv4") == 0);
+    log_reset();
+    CHECK(tumgrd_reconcile_round_step(&db, &cfg, &round) == 0);
+    CHECK(round.failed == 0);
+    CHECK(!log_has("uid d2"));
+    CHECK(!log_has("tuctl_client"));
+    CHECK(!log_has("ktuctl"));
+    CHECK(tumgrd_db_get_node(&db, KEY, PORT, "d2", "ipv4", &out) == 1);
+    tumgrd_reconcile_round_free(&round);
+  }
+
+  printf("reconcile: a node updated mid-round is applied with the new config\n");
+  /* 同一轮里被改过的节点要用改后的值去应用，而不是快照里的旧值 */
+  delete_all_nodes(&db);
+  add_node(&db, "u1", 1457, "ipv4", 0, "key-u1", 0);
+  add_node(&db, "u2", 1458, "ipv4", 0, "key-u2", 0);
+  {
+    struct tumgrd_reconcile_round round = {0};
+    struct tumgrd_node           updated;
+
+    CHECK(tumgrd_reconcile_round_start(&db, &round, true) == 0);
+    CHECK(round.count == 2);
+    CHECK(tumgrd_reconcile_round_step(&db, &cfg, &round) == 1);
+
+    /* u2 还没轮到：改掉它的 description（应用时会作为 comment 传给 ktuctl） */
+    CHECK(tumgrd_db_get_node(&db, KEY, PORT, "u2", "ipv4", &updated) == 0);
+    snprintf(updated.description, sizeof(updated.description), "fresh-desc");
+    CHECK(tumgrd_db_upsert_node(&db, &updated, true) == 0);
+
+    log_reset();
+    CHECK(tumgrd_reconcile_round_step(&db, &cfg, &round) == 0);
+    CHECK(round.failed == 0);
+    CHECK(log_line_has("client-add", "fresh-desc"));
+    tumgrd_reconcile_round_free(&round);
+  }
+
   printf("reconcile: an auto node cannot poison the ipv4 slot\n");
   /* 端点只回 v6：自动模式节点会拿到 v6 地址；显式 ipv4 的节点必须自己重新探测并失败，
    * 不能复用那个 v6 地址（两个地址族各占一个缓存槽） */
@@ -519,22 +610,7 @@ int main(void) {
   }
   /* 只留 n9：别的节点在这一轮也会各自调一次（已经卡住的）tuctl_client，
    * 那样量到的时间就不是"一个 deadline"了 */
-  {
-    struct tumgrd_node *list  = NULL;
-    size_t              count = 0;
-
-    if (tumgrd_db_list_nodes(&db, &list, &count) == 0) {
-      size_t i;
-
-      for (i = 0; i < count; i++) {
-        tumgrd_db_delete_node(&db, list[i].server_host, list[i].server_port, list[i].uid, list[i].ip_version);
-      }
-      tumgrd_db_free_nodes(list);
-    } else {
-      printf("  FAIL: cannot list nodes before the deadline scenario\n");
-      failures++;
-    }
-  }
+  delete_all_nodes(&db);
   add_node(&db, "n9", 1452, "ipv4", 0, "key-old-9", 0);
   {
     char tool[512];
