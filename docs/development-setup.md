@@ -9,10 +9,9 @@ This guide explains how to set up the development environment for the tumgrd pro
 - CMake 3.16 or higher
 - SQLite3 development libraries
 - OpenWrt SDK (for cross-compilation)
+- libubox/libubus (OpenWrt IPC libraries; required by the daemon build, not by the host tests)
 
 ### Optional Tools
-- libubox/libubus (OpenWrt IPC libraries)
-- libuci (OpenWrt configuration interface)
 - Git (for version control)
 
 ## Building from Source

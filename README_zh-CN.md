@@ -261,7 +261,6 @@ flowchart LR
 - OpenWrt；
 - `libubus`、`libubox`；
 - `sqlite3`、`libsqlite3`；
-- `libuci`：可选，用于 WAN 接口检测；
 - `tutuicmptunnel-kmod` 内核模块；
 - `tuctl_client`、`ktuctl` 工具。
 

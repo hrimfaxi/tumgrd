@@ -27,8 +27,7 @@ tumgrd is designed to run on OpenWrt routers and manage tunnel node configuratio
 
 ### Dependencies
 - **SQLite3:** For database storage
-- **libubox/libubus:** For IPC (optional but recommended)
-- **libuci:** For UCI configuration (optional)
+- **libubox/libubus:** Required for the daemon build (IPC); not needed for the host tests
 
 ## Installation Methods
 

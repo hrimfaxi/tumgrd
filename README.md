@@ -261,7 +261,6 @@ Runtime environment:
 - OpenWrt;
 - `libubus`, `libubox`;
 - `sqlite3`, `libsqlite3`;
-- `libuci`: Optional, for WAN interface detection;
 - `tutuicmptunnel-kmod` kernel module;
 - `tuctl_client`, `ktuctl` tools.
 

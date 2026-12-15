@@ -3,10 +3,6 @@
 #include "log.h"
 #include "try.h"
 
-#ifdef TUMGRD_UCI_ENABLED
-#include <uci.h>
-#endif
-
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -222,59 +218,15 @@ int ensure_parent_dir(const char *path) {
   return _mkdir_p(dir, 0755);
 }
 
-int check_wan_interface(const char *ifname, bool *is_wan) {
-#ifdef TUMGRD_UCI_ENABLED
-  struct uci_context *ctx     = NULL;
-  struct uci_ptr      ptr     = {};
-  char                query[] = "network.wan.device";
-  int                 err     = 0;
-
-  if (!ifname || !is_wan) {
-    return -EINVAL;
+bool check_wan_interface(const char *ifname) {
+  /* ubus 的 network.interface 事件带的是逻辑接口名：WAN 段固定叫 wan，它的 IPv6
+   * 伴生段叫 wan6 / wan_6，这几个名字直接认。逻辑接口改名成别的就不认了，
+   * 退回周期轮询。 */
+  if (!ifname) {
+    return false;
   }
 
-  *is_wan = false;
-
-  /* ubus 的 network.interface 事件带的是逻辑接口名：WAN 段固定叫 wan，IPv6 伴生段
-   * 叫 wan6 / wan_6，这几个名字直接认。只比 device 会漏掉 VLAN 或以太网直连做 WAN
-   * 的配置（device 是 wan.100、eth1 之类），而 PPPoE 和 wan6 段常常根本没有 device。 */
-  if (streq(ifname, "wan") || streq(ifname, "wan6") || streq(ifname, "wan_6")) {
-    *is_wan = true;
-    return 0;
-  }
-
-  ctx = try2_p(uci_alloc_context());
-
-  /* 查不到 device 不是错误，只说明这个逻辑名不是 WAN */
-  if (uci_lookup_ptr(ctx, &ptr, query, true) != UCI_OK) {
-    goto err_cleanup;
-  }
-
-  if (ptr.o && ptr.o->type == UCI_TYPE_STRING) {
-    *is_wan = streq(ptr.o->v.string, ifname);
-  } else if (ptr.o && ptr.o->type == UCI_TYPE_LIST) {
-    struct uci_element *e;
-
-    uci_foreach_element(&ptr.o->v.list, e) {
-      if (streq(e->name, ifname)) {
-        *is_wan = true;
-        break;
-      }
-    }
-  }
-
-err_cleanup:
-  if (ctx) {
-    uci_free_context(ctx);
-    ctx = NULL;
-  }
-
-  return err;
-#else
-  (void) ifname;
-  (void) is_wan;
-  return -ENOSYS; /* 未编译 UCI：无法判断哪个接口是 WAN */
-#endif
+  return streq(ifname, "wan") || streq(ifname, "wan6") || streq(ifname, "wan_6");
 }
 
 bool is_safe_id(const char *s) {

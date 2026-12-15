@@ -85,7 +85,6 @@ err_cleanup:
 
 - `libubox` / `libubus`（必需）
 - `sqlite3`（必需）
-- `libuci`（可选，编译时由 `TUMGRD_UCI_ENABLED` 宏控制）
 - `tuctl_client`、`ktuctl`（运行时，用于隧道操作）
 - `jsonfilter`（`tumgr` CLI 用于表格输出）
 

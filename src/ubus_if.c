@@ -634,30 +634,17 @@ static void net_event_cb(struct ubus_context *ctx, struct ubus_event_handler *ev
   log_debug("[ubus] network.interface %s %s", ifname, action);
 
   /* 只处理 ifup 事件，且接口匹配 */
-  if (streq(action, "ifup")) {
-    int  err;
-    bool is_wan = false;
-
-    err = check_wan_interface(ifname, &is_wan);
-    if (err) {
-      /* 未编译 UCI，或 UCI 查询失败：这个构建没有 WAN 快速通道，只能靠周期轮询。
-       * 属于正常降级，不是故障，所以不打 error */
-      log_debug("[ubus] wan detection unavailable (err=%d) for %s, relying on periodic reconcile", err, ifname);
-      return;
+  if (streq(action, "ifup") && check_wan_interface(ifname)) {
+    log_info("[ubus] WAN interface %s up, scheduling forced reconcile", ifname);
+    /* 正在跑的轮次里那份共享探测结果（round->probe）是 WAN 起来之前的地址，
+     * 丢掉它，剩下的节点重新探测，不要拿旧地址去配置 */
+    if (tctx->async_round_active) {
+      memset(&tctx->async_round.probe, 0, sizeof(tctx->async_round.probe));
     }
-
-    if (is_wan) {
-      log_info("[ubus] WAN interface %s up, scheduling forced reconcile", ifname);
-      /* 正在跑的轮次里那份共享探测结果（round->probe）是 WAN 起来之前的地址，
-       * 丢掉它，剩下的节点重新探测，不要拿旧地址去配置 */
-      if (tctx->async_round_active) {
-        memset(&tctx->async_round.probe, 0, sizeof(tctx->async_round.probe));
-      }
-      /* PPPoE 拨起来时 wan 和 wan6 两个逻辑接口会在几毫秒内各发一个 ifup，直接各跑一次
-       * 就会把每条隧道的远端和本地配置拆建两遍。这里按固定窗口合并：重复 set 会把
-       * uloop_timeout 往后推，最后只跑一次。 */
-      uloop_timeout_set(&tctx->wan_event_timer, TUMGRD_WAN_EVENT_COALESCE_MS);
-    }
+    /* PPPoE 拨起来时 wan 和 wan6 两个逻辑接口会在几毫秒内各发一个 ifup，直接各跑一次
+     * 就会把每条隧道的远端和本地配置拆建两遍。这里按固定窗口合并：重复 set 会把
+     * uloop_timeout 往后推，最后只跑一次。 */
+    uloop_timeout_set(&tctx->wan_event_timer, TUMGRD_WAN_EVENT_COALESCE_MS);
   }
 }
 
