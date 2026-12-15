@@ -141,10 +141,18 @@ static int wal_mode_cb(void *data, int ncols, char **vals, char **colnames) {
   return 0;
 }
 
+static void tighten_db_file(const char *path) {
+  if (chmod(path, 0600) != 0 && errno != ENOENT) {
+    log_warn("[db] chmod(%s, 0600) failed: %s", path, strerror(errno));
+  }
+}
+
 int tumgrd_db_open(struct tumgrd_db *db, const char *path) {
   int         err = -1;
   const char *db_path;
   sqlite3    *conn = NULL;
+  mode_t      saved_umask;
+  int         open_rc;
 
   if (!db) {
     goto err_cleanup;
@@ -154,8 +162,30 @@ int tumgrd_db_open(struct tumgrd_db *db, const char *path) {
   db_path = (path && path[0] != '\0') ? path : TUMGRD_DB_PATH;
   copy_string(db->path, sizeof(db->path), db_path);
   try2(ensure_parent_dir(db->path), "[db] ensure parent dir failed for %s: %s", db->path, strerror(errno));
-  SQLITE_TRY(sqlite3_open_v2(db->path, &conn, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL), conn, "open_v2");
+
+  /* 库里存着 psk 和 xor 密钥：新库必须按 0600 创建，-wal/-shm 会沿用库文件的权限 */
+  saved_umask = umask(0077);
+  open_rc     = sqlite3_open_v2(db->path, &conn, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+  umask(saved_umask);
+  if (open_rc != SQLITE_OK) {
+    sqlite_log_error(conn, "open_v2", open_rc);
+    goto err_cleanup;
+  }
   db->conn = conn;
+
+  /* 老版本建出来的库（以及它留下的 -wal/-shm）是 0644，补一刀。
+   * 改主库权限不会影响已经存在的辅助文件，所以三个都要动；文件不存在（还没生成）
+   * 不算错，其它错误只告警不致命（只读介质之类） */
+  tighten_db_file(db->path);
+  {
+    char aux[sizeof(db->path) + 8];
+
+    snprintf(aux, sizeof(aux), "%s-wal", db->path);
+    tighten_db_file(aux);
+    snprintf(aux, sizeof(aux), "%s-shm", db->path);
+    tighten_db_file(aux);
+  }
+
   sqlite3_busy_timeout(db->conn, 3000);
 
   char journal_mode[JOURNAL_MODE_LEN] = {0};
