@@ -237,7 +237,7 @@ static int extract_ip(const char *text, const char *ip_version, char *out, size_
 /*
  * 通过连接外部 IPv6 主机获取本机 WAN IPv6 地址
  * 原理：connect() 后 getsockname() 返回的是内核选路后的源地址
- * 这个地址是能出网的全球单播地址，而非 fe80::/10 等链路本地地址
+ * 只有能出网的全球单播地址才算数，判定规则与 HTTP 探测一致（ipv6_is_public）
  */
 static int detect_ipv6_wan_by_connect(const char *host, int port, char *out, size_t out_len) {
   struct addrinfo         hints, *res = NULL, *rp = NULL;
@@ -353,9 +353,9 @@ static int detect_ipv6_wan_by_connect(const char *host, int port, char *out, siz
     goto err_cleanup;
   }
 
-  /* 过滤掉链路本地地址（理论上不应该出现，但做个保险） */
-  if (IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
-    log_error("[ipdetect] got link-local address %s, not a WAN address", out);
+  /* 与 HTTP 探测同一套公网判定：链路本地、Teredo、6to4、NAT64、ULA 都不能用 */
+  if (!ipv6_is_public(&sin6->sin6_addr)) {
+    log_error("[ipdetect] got non-public address %s, not a WAN address", out);
     err = -1;
     goto err_cleanup;
   }
