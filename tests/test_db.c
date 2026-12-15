@@ -1,6 +1,7 @@
 /* db.c 的增删改查与轮换状态机守卫。跑法见 tests/run.sh。 */
 #include "db.h"
 #include "log.h"
+#include "tumgrd.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -246,6 +247,26 @@ static void test_permissions(void) {
   remove_db_files(path);
 }
 
+/* 老库的 ip_check_url 默认值是裸主机名，读出来必须归一化成完整的默认 URL，否则
+ * reconcile 会把它当成自定义 URL，每轮单独探测一次、不再共用探测 */
+static void test_legacy_ip_check_url(struct tumgrd_db *db) {
+  struct tumgrd_node n, out;
+
+  make_node(&n, "legacy1", NULL);
+  n.client_port = 1450;
+  snprintf(n.ip_check_url, sizeof(n.ip_check_url), "%s", TUMGRD_DEFAULT_IP_CHECK_HOST);
+  CHECK(tumgrd_db_upsert_node(db, &n, true) == 0);
+  CHECK(tumgrd_db_get_node(db, KEY, PORT, "legacy1", "ipv4", &out) == 0);
+  CHECK(strcmp(out.ip_check_url, TUMGRD_DEFAULT_IP_CHECK_URL) == 0);
+
+  make_node(&n, "custom1", NULL);
+  n.client_port = 1451;
+  snprintf(n.ip_check_url, sizeof(n.ip_check_url), "http://192.0.2.1/ip");
+  CHECK(tumgrd_db_upsert_node(db, &n, true) == 0);
+  CHECK(tumgrd_db_get_node(db, KEY, PORT, "custom1", "ipv4", &out) == 0);
+  CHECK(strcmp(out.ip_check_url, "http://192.0.2.1/ip") == 0);
+}
+
 int main(void) {
   struct tumgrd_db db;
   char            path[] = "/tmp/tumgrd-test-db-XXXXXX";
@@ -270,6 +291,8 @@ int main(void) {
   test_crud(&db);
   printf("db: rotation state machine\n");
   test_rotation(&db);
+  printf("db: legacy ip_check_url normalisation\n");
+  test_legacy_ip_check_url(&db);
   test_permissions();
 
   tumgrd_db_close(&db);

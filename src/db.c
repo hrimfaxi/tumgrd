@@ -98,6 +98,11 @@ static int row_to_node(sqlite3_stmt *stmt, struct tumgrd_node *node) {
   }
 
   column_text(stmt, 9, node->ip_check_url, sizeof(node->ip_check_url));
+  /* 老库的 schema 默认值是裸主机名，和运行时的默认 URL 不是一个字符串，
+   * 不归一化的话该节点会被当成自定义 URL，每轮自己探测一次、不共用 */
+  if (streq(node->ip_check_url, TUMGRD_DEFAULT_IP_CHECK_HOST)) {
+    copy_string(node->ip_check_url, sizeof(node->ip_check_url), TUMGRD_DEFAULT_IP_CHECK_URL);
+  }
   column_text(stmt, 10, node->ip_version, sizeof(node->ip_version));
   column_text(stmt, 11, node->current_ip, sizeof(node->current_ip));
   node->last_updated = (int64_t) sqlite3_column_int64(stmt, 12);
