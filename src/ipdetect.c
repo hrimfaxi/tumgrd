@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* 全局 SO_MARK 值，默认 2，由 main 通过 set_ipdetect_fwmark() 设置 */
@@ -24,6 +26,165 @@ static int g_ipdetect_fwmark = TUMGRD_IPDETECT_FWMARK;
 
 void set_ipdetect_fwmark(int mark) {
   g_ipdetect_fwmark = mark;
+}
+
+/* 解析缓存：getaddrinfo 是阻塞的，而探测全在唯一的 uloop 线程里同步跑。
+ * 上游 DNS 坏掉时它会按 resolv.conf 的 timeout × attempts 阻塞（musl 下约 10 秒），
+ * 期间所有 ubus 方法和 reconcile 一起冻结，每 60 秒来一次。所以解析结果缓存复用：
+ * 只有连续探测失败才重新解析；解析本身失败后冷却一段时间再试，避免每个周期都撞
+ * 同一次阻塞。缓存的地址打不上 mark 也一样会被拒绝，见 http_get_with_mark。 */
+#define IPDETECT_DNS_CACHE_SLOTS      4
+#define IPDETECT_DNS_MAX_ADDRS        4
+#define IPDETECT_DNS_FAIL_THRESHOLD   2
+#define IPDETECT_DNS_RETRY_COOLDOWN_S 300
+
+struct dns_cache_entry {
+  bool                    used;
+  char                    host[256]; /* 合法 DNS 名最长 253 字节 */
+  int                     family;    /* hints.ai_family: AF_UNSPEC 或 AF_INET6 */
+  struct sockaddr_storage addr[IPDETECT_DNS_MAX_ADDRS];
+  socklen_t               addr_len[IPDETECT_DNS_MAX_ADDRS];
+  size_t                  addr_count;
+  int                     consecutive_failures;
+  bool                    resolve_needed;
+  int64_t                 next_resolve_at; /* 单调时钟秒数，不受 NTP 回拨影响 */
+};
+
+static struct dns_cache_entry g_dns_cache[IPDETECT_DNS_CACHE_SLOTS];
+
+/* 冷却时间是"多久以后"的相对量：用墙钟算的话，NTP 一校时往回跳，冷却会被拉长
+ * 好几倍（DNS 恢复后 IP 更新一直不跑）。单调时钟只往前走。 */
+static int64_t ipdetect_monotonic_s(void) {
+  struct timespec ts;
+
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    return 0;
+  }
+  return (int64_t) ts.tv_sec;
+}
+
+static struct dns_cache_entry *dns_cache_get(const char *host, int family) {
+  struct dns_cache_entry *slot = NULL;
+  size_t                  i;
+
+  if (!host || strlen(host) >= sizeof(slot->host)) {
+    return NULL;
+  }
+
+  for (i = 0; i < IPDETECT_DNS_CACHE_SLOTS; i++) {
+    struct dns_cache_entry *e = &g_dns_cache[i];
+
+    if (e->used && e->family == family && strcmp(e->host, host) == 0) {
+      return e;
+    }
+    if (!e->used && !slot) {
+      slot = e;
+    }
+  }
+  if (!slot) {
+    slot = &g_dns_cache[0]; /* 槽用满了就顶掉第一个 */
+  }
+
+  memset(slot, 0, sizeof(*slot));
+  slot->used           = true;
+  slot->family         = family;
+  slot->resolve_needed = true;
+  copy_string(slot->host, sizeof(slot->host), host);
+
+  return slot;
+}
+
+static void sockaddr_set_port(struct sockaddr_storage *ss, int port) {
+  if (ss->ss_family == AF_INET) {
+    ((struct sockaddr_in *) ss)->sin_port = htons((uint16_t) port);
+  } else if (ss->ss_family == AF_INET6) {
+    ((struct sockaddr_in6 *) ss)->sin6_port = htons((uint16_t) port);
+  }
+}
+
+/* 解析 host（带缓存），把最多 max_addrs 个地址拷贝到调用方的数组里。
+ * 返回地址数量；0 表示解析失败且没有可复用的旧地址。端口不在缓存里，由调用方按需设置。 */
+static size_t resolve_host_cached(const char *host, int family, struct sockaddr_storage *addrs, socklen_t *lens,
+                                  size_t max_addrs) {
+  struct dns_cache_entry *e   = dns_cache_get(host, family);
+  int64_t                 now = ipdetect_monotonic_s();
+  size_t                  i, n;
+
+  if (!e) {
+    return 0;
+  }
+
+  if (e->resolve_needed && e->next_resolve_at <= now) {
+    struct addrinfo hints, *res = NULL, *rp;
+    int             gai_ret;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = family;
+    hints.ai_socktype = SOCK_STREAM;
+
+    gai_ret = getaddrinfo(host, "0", &hints, &res);
+    if (gai_ret != 0) {
+      log_error("[ipdetect] getaddrinfo failed for %s: %s", host, gai_strerror(gai_ret));
+      e->next_resolve_at = now + IPDETECT_DNS_RETRY_COOLDOWN_S;
+    } else {
+      e->addr_count = 0;
+      for (rp = res; rp && e->addr_count < IPDETECT_DNS_MAX_ADDRS; rp = rp->ai_next) {
+        if (rp->ai_family != AF_INET && rp->ai_family != AF_INET6) {
+          continue;
+        }
+        if ((size_t) rp->ai_addrlen > sizeof(e->addr[0])) {
+          continue;
+        }
+        memset(&e->addr[e->addr_count], 0, sizeof(e->addr[0]));
+        memcpy(&e->addr[e->addr_count], rp->ai_addr, rp->ai_addrlen);
+        e->addr_len[e->addr_count] = rp->ai_addrlen;
+        e->addr_count++;
+      }
+      freeaddrinfo(res);
+      if (e->addr_count == 0) {
+        /* 解析协议上成功但没给出可用地址：与解析失败一样按冷却处理 */
+        e->next_resolve_at = now + IPDETECT_DNS_RETRY_COOLDOWN_S;
+      } else {
+        e->resolve_needed       = false;
+        e->consecutive_failures = 0;
+        e->next_resolve_at      = 0;
+      }
+    }
+  }
+
+  if (e->addr_count == 0) {
+    return 0;
+  }
+
+  n = e->addr_count < max_addrs ? e->addr_count : max_addrs;
+  for (i = 0; i < n; i++) {
+    memcpy(&addrs[i], &e->addr[i], sizeof(addrs[i]));
+    lens[i] = e->addr_len[i];
+  }
+
+  return n;
+}
+
+/* 用缓存地址发起连接失败：连续失败到阈值就要求下次重新解析（DNS 可能换了地址） */
+static void note_resolve_probe_failed(const char *host, int family) {
+  struct dns_cache_entry *e = dns_cache_get(host, family);
+
+  if (!e) {
+    return;
+  }
+  e->consecutive_failures++;
+  if (e->consecutive_failures >= IPDETECT_DNS_FAIL_THRESHOLD) {
+    e->consecutive_failures = 0;
+    e->resolve_needed       = true;
+  }
+}
+
+static void note_resolve_probe_ok(const char *host, int family) {
+  struct dns_cache_entry *e = dns_cache_get(host, family);
+
+  if (e) {
+    e->consecutive_failures = 0;
+  }
 }
 
 static int is_ipv6(const char *s) {
@@ -239,15 +400,12 @@ static int extract_ip(char *text, const char *ip_version, char *out, size_t out_
  * 只有能出网的全球单播地址才算数，判定规则与 HTTP 探测一致（ipv6_is_public）
  */
 static int detect_ipv6_wan_by_connect(const char *host, int port, char *out, size_t out_len) {
-  struct addrinfo         hints, *res = NULL, *rp = NULL;
   int                     sockfd = -1;
   int                     err;
   struct sockaddr_storage local_addr;
   socklen_t               addr_len = sizeof(local_addr);
   void                   *addr_ptr = NULL;
   const char             *addr_str = NULL;
-  char                    port_str[16];
-  int                     gai_ret;
 
   if (!out || out_len == 0) {
     return -1;
@@ -262,77 +420,86 @@ static int detect_ipv6_wan_by_connect(const char *host, int port, char *out, siz
     port = 80;
   }
 
-  snprintf(port_str, sizeof(port_str), "%d", port);
-
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family   = AF_INET6;    /* 强制 IPv6 */
-  hints.ai_socktype = SOCK_STREAM; /* TCP */
-
-  gai_ret = getaddrinfo(host, port_str, &hints, &res);
-  if (gai_ret != 0) {
-    log_error("[ipdetect] getaddrinfo failed for %s:%d: %s", host, port, gai_strerror(gai_ret));
-    err = -1;
-    goto err_cleanup;
-  }
-
   /* 尝试连接第一个可用的地址 */
-  for (rp = res; rp != NULL; rp = rp->ai_next) {
-    sockfd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-    if (sockfd < 0)
-      continue;
+  {
+    struct sockaddr_storage addrs[IPDETECT_DNS_MAX_ADDRS];
+    socklen_t               lens[IPDETECT_DNS_MAX_ADDRS];
+    size_t                  n_addrs = resolve_host_cached(host, AF_INET6, addrs, lens, IPDETECT_DNS_MAX_ADDRS);
+    size_t                  i;
 
-    /* 打上 fwmark 避免被透明代理劫持 */
-    if (setsockopt(sockfd, SOL_SOCKET, SO_MARK, &g_ipdetect_fwmark, sizeof(g_ipdetect_fwmark)) < 0) {
-      log_error("[ipdetect] SO_MARK failed (IPv6 connect): %s", strerror(errno));
+    if (n_addrs == 0) {
+      log_error("[ipdetect] cannot resolve %s", host);
+      err = -1;
+      goto err_cleanup;
     }
 
-    // ---- 非阻塞 connect 实现超时 ----
-    int flags = fcntl(sockfd, F_GETFL, 0);
-    fcntl(sockfd, F_SETFL, flags | O_NONBLOCK);
+    for (i = 0; i < n_addrs; i++) {
+      sockaddr_set_port(&addrs[i], port);
+      sockfd = socket(addrs[i].ss_family, SOCK_STREAM, 0);
+      if (sockfd < 0) {
+        continue;
+      }
 
-    int ret = connect(sockfd, rp->ai_addr, rp->ai_addrlen);
-    if (ret < 0 && errno != EINPROGRESS) {
-      close(sockfd);
-      sockfd = -1;
-      continue;
-    }
+      /* 打上 fwmark 避免被透明代理劫持。打不上 mark 的探测可能走隧道，拿到的
+       * 是本端出口地址而不是 WAN 地址，所以直接判失败，不能继续。 */
+      if (setsockopt(sockfd, SOL_SOCKET, SO_MARK, &g_ipdetect_fwmark, sizeof(g_ipdetect_fwmark)) < 0) {
+        log_error("[ipdetect] SO_MARK failed (IPv6 connect): %s (refusing to probe without mark)", strerror(errno));
+        close(sockfd);
+        sockfd = -1;
+        err    = -1;
+        goto err_cleanup;
+      }
 
-    if (ret < 0 && errno == EINPROGRESS) {
-      fd_set         wfds;
-      struct timeval tv;
+      // ---- 非阻塞 connect 实现超时 ----
+      int flags = fcntl(sockfd, F_GETFL, 0);
+      fcntl(sockfd, F_SETFL, flags | O_NONBLOCK);
 
-      FD_ZERO(&wfds);
-      FD_SET(sockfd, &wfds);
-      tv.tv_sec  = 3;
-      tv.tv_usec = 0;
-
-      ret = select(sockfd + 1, NULL, &wfds, NULL, &tv);
-      if (ret <= 0) {
+      int ret = connect(sockfd, (struct sockaddr *) &addrs[i], lens[i]);
+      if (ret < 0 && errno != EINPROGRESS) {
         close(sockfd);
         sockfd = -1;
         continue;
       }
 
-      int       so_error;
-      socklen_t len = sizeof(so_error);
-      getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &so_error, &len);
-      if (so_error != 0) {
-        close(sockfd);
-        sockfd = -1;
-        continue;
-      }
-    }
+      if (ret < 0 && errno == EINPROGRESS) {
+        fd_set         wfds;
+        struct timeval tv;
 
-    // 连接成功，恢复阻塞模式（可选）
-    fcntl(sockfd, F_SETFL, flags);
-    break;
+        FD_ZERO(&wfds);
+        FD_SET(sockfd, &wfds);
+        tv.tv_sec  = 3;
+        tv.tv_usec = 0;
+
+        ret = select(sockfd + 1, NULL, &wfds, NULL, &tv);
+        if (ret <= 0) {
+          close(sockfd);
+          sockfd = -1;
+          continue;
+        }
+
+        int       so_error;
+        socklen_t len = sizeof(so_error);
+        getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &so_error, &len);
+        if (so_error != 0) {
+          close(sockfd);
+          sockfd = -1;
+          continue;
+        }
+      }
+
+      // 连接成功，恢复阻塞模式（可选）
+      fcntl(sockfd, F_SETFL, flags);
+      break;
+    }
   }
 
   if (sockfd < 0) {
+    note_resolve_probe_failed(host, AF_INET6);
     err = -1;
     log_error("[ipdetect] failed to connect to %s:%d", host, port);
     goto err_cleanup;
   }
+  note_resolve_probe_ok(host, AF_INET6);
 
   try2(getsockname(sockfd, (struct sockaddr *) &local_addr, &addr_len), "[ipdetect] getsockname failed");
 
@@ -365,9 +532,6 @@ err_cleanup:
   if (sockfd >= 0) {
     close(sockfd);
     sockfd = -1;
-  }
-  if (res) {
-    freeaddrinfo(res);
   }
 
   return err;
@@ -508,72 +672,75 @@ int ipdetect_check_url(const char *url) {
 /**
  * 内部 HTTP GET 请求，打上 SO_MARK=2 绕过 xtp-rs。
  * 只支持 HTTP/1.0，端口由参数指定。
- * 会遍历 getaddrinfo 结果重试连接。
+ * 会遍历解析缓存里的地址重试连接（解析见 resolve_host_cached）。
  * 读取响应直到 EOF 或缓冲区满，自动跳过 HTTP 头部，只保留 body。
  */
 static int http_get_with_mark(const char *host, int port, const char *path, char *out, size_t out_len) {
-  int             ret = -1, sock = -1;
-  struct addrinfo hints, *res, *rp;
-  char            service[8];
-  char            request[512];
-  char            response[IPDETECT_RESPONSE_MAX] = {0};
-  size_t          total                           = 0;
-  ssize_t         n;
-  size_t          req_len, sent;
+  int     ret = -1, sock = -1;
+  char    request[512];
+  char    response[IPDETECT_RESPONSE_MAX] = {0};
+  size_t  total                           = 0;
+  ssize_t n;
+  size_t  req_len, sent;
 
   if (!host || !path || !out || out_len == 0)
     return -1;
 
-  snprintf(service, sizeof(service), "%d", port);
+  {
+    struct sockaddr_storage addrs[IPDETECT_DNS_MAX_ADDRS];
+    socklen_t               lens[IPDETECT_DNS_MAX_ADDRS];
+    size_t                  n_addrs = resolve_host_cached(host, AF_UNSPEC, addrs, lens, IPDETECT_DNS_MAX_ADDRS);
+    size_t                  i;
 
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family   = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-
-  if (getaddrinfo(host, service, &hints, &res) != 0) {
-    log_error("[ipdetect] getaddrinfo failed for %s:%d", host, port);
-    return -1;
-  }
-
-  for (rp = res; rp != NULL; rp = rp->ai_next) {
-    sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-    if (sock < 0)
-      continue;
-
-    if (setsockopt(sock, SOL_SOCKET, SO_MARK, &g_ipdetect_fwmark, sizeof(g_ipdetect_fwmark)) < 0) {
-      log_error("[ipdetect] SO_MARK failed: %s (continuing without mark)", strerror(errno));
+    if (n_addrs == 0) {
+      log_error("[ipdetect] cannot resolve %s:%d", host, port);
+      return -1;
     }
 
-    /*
-     * 必须设超时:阻塞 socket 上服务端"收下请求但不回包"会让 recv 永久挂起,
-     * 单线程 daemon 会整体冻死。Linux 上 SO_SNDTIMEO 同时约束阻塞 connect。
-     * 两个 setsockopt 独立调用:RCVTIMEO 是关键项,不能因前者失败被短路跳过。
-     */
-    {
-      struct timeval tv = {.tv_sec = TUMGRD_IPDETECT_TIMEOUT_S, .tv_usec = 0};
+    for (i = 0; i < n_addrs; i++) {
+      sockaddr_set_port(&addrs[i], port);
+      sock = socket(addrs[i].ss_family, SOCK_STREAM, 0);
+      if (sock < 0)
+        continue;
 
-      if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
-        log_error("[ipdetect] SO_SNDTIMEO failed: %s", strerror(errno));
+      /* 打不上 mark 的探测会走隧道出去，看到的"公网 IP"是隧道出口地址，且不会自愈。
+       * 所以这是致命错误：本次探测失败，而不是带着错误标记继续。 */
+      if (setsockopt(sock, SOL_SOCKET, SO_MARK, &g_ipdetect_fwmark, sizeof(g_ipdetect_fwmark)) < 0) {
+        log_error("[ipdetect] SO_MARK failed: %s (refusing to probe without mark)", strerror(errno));
+        close(sock);
+        return -1;
       }
-      if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
-        log_error("[ipdetect] SO_RCVTIMEO failed: %s", strerror(errno));
+
+      /*
+       * 必须设超时:阻塞 socket 上服务端"收下请求但不回包"会让 recv 永久挂起,
+       * 单线程 daemon 会整体冻死。Linux 上 SO_SNDTIMEO 同时约束阻塞 connect。
+       * 两个 setsockopt 独立调用:RCVTIMEO 是关键项,不能因前者失败被短路跳过。
+       */
+      {
+        struct timeval tv = {.tv_sec = TUMGRD_IPDETECT_TIMEOUT_S, .tv_usec = 0};
+
+        if (setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) < 0) {
+          log_error("[ipdetect] SO_SNDTIMEO failed: %s", strerror(errno));
+        }
+        if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+          log_error("[ipdetect] SO_RCVTIMEO failed: %s", strerror(errno));
+        }
       }
+
+      if (connect(sock, (struct sockaddr *) &addrs[i], lens[i]) == 0)
+        break;
+
+      close(sock);
+      sock = -1;
     }
-
-    if (connect(sock, rp->ai_addr, rp->ai_addrlen) == 0)
-      break;
-
-    close(sock);
-    sock = -1;
   }
 
   if (sock < 0) {
+    note_resolve_probe_failed(host, AF_UNSPEC);
     log_error("[ipdetect] connect to %s:%d failed", host, port);
-    freeaddrinfo(res);
     return -1;
   }
-  freeaddrinfo(res);
-  res = NULL;
+  note_resolve_probe_ok(host, AF_UNSPEC);
 
   /* 构造 HTTP 请求 */
   char host_header[288];
@@ -655,7 +822,9 @@ static int http_get_with_mark(const char *host, int port, const char *path, char
   while (*status_line == ' ')
     status_line++;
   if (strncmp(status_line, "200", 3) != 0) {
-    log_error("[ipdetect] HTTP status not 200");
+    size_t slen = strcspn(status_line, "\r\n");
+
+    log_error("[ipdetect] HTTP status not 200: %.*s", (int) slen, status_line);
     goto out;
   }
 

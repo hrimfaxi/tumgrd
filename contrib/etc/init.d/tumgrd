@@ -4,7 +4,7 @@ START=95
 STOP=10
 USE_PROCD=1
 
-PROG=/usr/sbin/tumgrd
+PROG=/usr/bin/tumgrd
 CONFIGNAME="tumgrd"
 
 start_service() {
@@ -17,7 +17,7 @@ start_service() {
 	config_get database main database '/lib/tumgrd/tumgrd.db'
 	config_get interval main interval '60'
 	config_get log_level main log_level 'info'
-	config_get enable_xor main enable_xor '0'
+	config_get enable_xor main enable_xor '1'
 	config_get use_client_ip main use_client_ip '1'
 
 	args="-d $database -i $interval"
@@ -31,7 +31,7 @@ start_service() {
 
 	procd_open_instance
 	procd_set_param command "$PROG" $args
-	procd_set_param respawn
+	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance

@@ -52,7 +52,7 @@ add_library(tumgrd_reconcile STATIC
 )
 target_link_libraries(tumgrd_reconcile PUBLIC tumgrd_ipdetect)
 
-# register 的合并/校验逻辑：ubus_if.c 没法在主机上跑（要 libubus），
+# register 的合并/校验逻辑：ubus_if.c 的 handler 直接依赖 libubus，
 # 所以这部分抽成了 src/register.c，这里直接编进来测
 add_executable(test_register test_register.c ${TUMGRD_SRC}/register.c)
 target_link_libraries(test_register PRIVATE tumgrd_ipdetect)
@@ -60,6 +60,13 @@ add_test(NAME register COMMAND test_register)
 
 add_library(tumgrd_testutil STATIC fake_http.c)
 target_include_directories(tumgrd_testutil PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+# 主机测试是非 root：SO_MARK 打不上（EPERM），而 ipdetect 现在把 mark 失败当致命
+# 错误。用链接期 --wrap 假装 mark 打上了，否则所有走网络探测的用例都会失败
+function(tumgrd_link_no_mark target)
+  target_sources(${target} PRIVATE no_mark_shim.c)
+  target_link_options(${target} PRIVATE -Wl,--wrap=setsockopt)
+endfunction()
 
 enable_testing()
 
@@ -77,13 +84,29 @@ add_test(NAME ipcheck COMMAND test_ipcheck)
 
 add_executable(test_ipresponse test_ipresponse.c)
 target_link_libraries(test_ipresponse PRIVATE tumgrd_ipdetect tumgrd_testutil)
+tumgrd_link_no_mark(test_ipresponse)
 add_test(NAME ipresponse COMMAND test_ipresponse)
 
 add_executable(test_reconcile test_reconcile.c)
 target_link_libraries(test_reconcile PRIVATE tumgrd_reconcile tumgrd_testutil)
+tumgrd_link_no_mark(test_reconcile)
 add_test(NAME reconcile COMMAND test_reconcile)
 # 超时用例本身会挂（看门狗坏了就会挂到睡 30s 的假工具自己退出，或者更久）
 set_tests_properties(reconcile PROPERTIES TIMEOUT 120)
+
+# ubus_if.c 的策略层：tests/stub 用最小 blobmsg + ubus 桩让它能在主机上编译，
+# 测试直接调挂在 ctx.ubus_obj 上的 handler（register/deregister/refresh/status）
+add_library(tumgrd_ubus_if STATIC
+  ${TUMGRD_SRC}/ubus_if.c
+  ${TUMGRD_SRC}/register.c
+  stub/fake_ubus.c
+)
+target_link_libraries(tumgrd_ubus_if PUBLIC tumgrd_reconcile)
+
+add_executable(test_ubus test_ubus.c)
+target_link_libraries(test_ubus PRIVATE tumgrd_ubus_if)
+tumgrd_link_no_mark(test_ubus)
+add_test(NAME ubus COMMAND test_ubus)
 
 # tumgr status 的回归测试（假 ubus + 假 jsonfilter；缺 python3 时以 77 跳过）
 add_test(NAME tumgr_status

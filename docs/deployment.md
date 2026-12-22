@@ -374,8 +374,8 @@ sqlite3 /lib/tumgrd/tumgrd.db "SELECT uid, last_updated FROM nodes ORDER BY last
 chmod 755 /usr/bin/tumgrd
 chmod 755 /usr/bin/tumgr
 
-# Database permissions
-chmod 644 /lib/tumgrd/tumgrd.db
+# Database permissions (holds PSKs and XOR keys; the daemon creates it 0600)
+chmod 600 /lib/tumgrd/tumgrd.db
 chmod 755 /lib/tumgrd
 
 # ACL permissions
@@ -384,36 +384,33 @@ chmod 644 /usr/share/acl.d/hrimfaxi.json
 
 ### User Account
 
-It's recommended to run tumgrd as a non-root user:
-
-```bash
-# Create dedicated user
-useradd -r -s /bin/false tumgrd
-
-# Set ownership
-chown tumgrd:tumgrd /lib/tumgrd
-chown tumgrd:tumgrd /lib/tumgrd/tumgrd.db
-
-# Run as user
-su -s /bin/sh -c "/usr/bin/tumgrd" tumgrd
-```
+tumgrd must run as root. IP detection marks its probe sockets with
+`SO_MARK`, which requires `CAP_NET_ADMIN`; `tuctl_client` and `ktuctl` also
+need root to change routes and interfaces. Running the daemon as a
+non-root user makes `SO_MARK` fail — and the daemon then refuses to probe
+rather than risk sending the probe through the tunnel and reading the wrong
+public IP — so node configuration would simply stop updating. Do not drop
+privileges with `useradd`/`su` or procd's `user` option.
 
 ### Network Security
 
-#### Firewall Configuration
-```bash
-# Restrict ubus access
-iptables -A INPUT -p unix -m owner --uid-owner tumgrd -j ACCEPT
-iptables -A INPUT -p unix -j DROP
+ubus (and its `tumgrd` object) is reachable only over its unix socket. Access
+is granted by the OpenWrt ACL file above, not by packet filters: unix sockets
+never traverse netfilter, so `iptables -p unix` rules do nothing.
 
-# Restrict database access
-iptables -A INPUT -p tcp --dport 3306 -j DROP  # If using MySQL
-```
+### Encryption
 
-#### Encryption
 - Use strong PSKs for tunnel authentication
 - Enable XOR keys for additional obfuscation
-- Consider using TLS for management traffic
+- Public IP detection is plain HTTP by design (`ip_check_url`, default
+  `http://ip.3322.net/`; HTTPS is not supported). The probe is neither
+  encrypted nor authenticated: anyone on the path between the router and the
+  probe server, including the probe server itself, can return any globally
+  routable address, and tumgrd will apply it to every node within one
+  interval (60s). The reserved-address filter only rejects private and
+  special-purpose answers, not a spoofed public one. Point `ip_check_url` at
+  a host you trust on the path, or accept that the public IP is visible in
+  cleartext.
 
 ## Monitoring and Logging
 

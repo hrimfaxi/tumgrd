@@ -304,7 +304,7 @@ Copy files to the router:
 
 ```bash
 # Daemon
-scp tumgrd root@<router>:/usr/sbin/tumgrd
+scp tumgrd root@<router>:/usr/bin/tumgrd
 
 # CLI client
 scp tumgr root@<router>:/usr/bin/tumgr
@@ -342,7 +342,7 @@ config tumgrd 'main'
 | `database` | `/lib/tumgrd/tumgrd.db` | SQLite database path. |
 | `interval` | `60` | Periodic check interval in seconds. |
 | `log_level` | `info` | Log level: `error`, `warn`, `info`, `debug`, `trace`. |
-| `enable_xor` | `0` | Whether to automatically generate XOR keys for newly registered nodes. |
+| `enable_xor` | `1` | Whether to automatically generate XOR keys for newly registered nodes. |
 | `use_client_ip` | `1` | Whether to use `@client_ip@` placeholder for server-side client address resolution. |
 
 ## Usage

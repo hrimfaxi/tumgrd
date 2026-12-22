@@ -40,10 +40,14 @@ is_uint() {
 }
 
 json_escape() {
+  _json_tab="$(printf '\t')"
+  _json_cr="$(printf '\r')"
   printf '%s' "$1" | sed \
     -e 's/\\/\\\\/g' \
     -e 's/"/\\"/g' \
-    -e ':a;N;$!ba;s/\n/\\n/g'
+    -e "s/${_json_tab}/\\\\t/g" \
+    -e "s/${_json_cr}/\\\\r/g" \
+    -e ':a;N;$!ba;s/\n/\\n/g' | tr -d '[:cntrl:]'
 }
 
 ubus_call() {

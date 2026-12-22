@@ -67,6 +67,14 @@ run_tumgr refresh -uid u1 -server-host h1 -server-port 14801 -ip-version ipv6 &&
 run_tumgr register -uid u1 -server-host h1 -server-port 14801 -client-port 1443 -psk p &&
   { payload_has '"ip_version"' && fail "register 没给 -ip-version 时不应发送 ip_version 字段"; }
 
+echo "tumgr cli: control characters in values are escaped, not left raw"
+
+run_tumgr register -uid u1 -server-host h1 -server-port 14801 -client-port 1443 -psk "$(printf 'a\tb\rc')" &&
+  { payload_has '"psk":"a\tb\rc"' || fail "psk 里的 tab/CR 应转义成 JSON 的 \\t/\\r，实际: $(cat "$TUMGRD_FAKE_ARGS")"; }
+if grep -q "$(printf '\t')" "$TUMGRD_FAKE_ARGS"; then
+  fail "载荷里不应出现裸 tab"
+fi
+
 if [ "$failures" -eq 0 ]; then
   echo "ok (0 failure(s))"
   exit 0

@@ -302,7 +302,7 @@ SDK，有多个候选则用 `gum` 选择，结果缓存到 `.sdk-<arch>.conf`。
 
 ```bash
 # 守护进程
-scp tumgrd root@<router>:/usr/sbin/tumgrd
+scp tumgrd root@<router>:/usr/bin/tumgrd
 
 # CLI 客户端
 scp tumgr root@<router>:/usr/bin/tumgr
@@ -340,7 +340,7 @@ config tumgrd 'main'
 | `database` | `/lib/tumgrd/tumgrd.db` | SQLite 数据库路径。 |
 | `interval` | `60` | 周期检查间隔，单位为秒。 |
 | `log_level` | `info` | 日志级别：`error`、`warn`、`info`、`debug`、`trace`。 |
-| `enable_xor` | `0` | 是否为新注册节点自动生成 XOR 密钥。 |
+| `enable_xor` | `1` | 是否为新注册节点自动生成 XOR 密钥。 |
 | `use_client_ip` | `1` | 是否使用 `@client_ip@` 占位符交由服务端解析客户端地址。 |
 
 ## 使用

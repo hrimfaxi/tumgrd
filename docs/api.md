@@ -355,4 +355,9 @@ tumgrd includes built-in rate limiting:
 - PSK and XOR keys are masked in debug logs
 - Database is stored with restricted permissions
 - ubus access is controlled by OpenWrt ACL system
-- IP detection uses SO_MARK to bypass transparent proxies
+- IP detection uses SO_MARK to bypass transparent proxies; a failed SO_MARK
+  aborts the probe instead of probing without the mark
+- Public IP detection is plain HTTP and unauthenticated: anyone on the path
+  (or the probe server) can spoof a globally routable answer, which the
+  daemon applies within one interval. Only point `ip_check_url` at a host
+  you trust; HTTPS is not supported.

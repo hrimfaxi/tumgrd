@@ -5,6 +5,7 @@
 #include "log.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int failures;
@@ -108,6 +109,29 @@ int main(void) {
     memset(body + len, 'x', 700);
     memcpy(body + len + 700, "\"}\n", 4);
     probe(body, "ipv4", 1);
+  }
+
+  /* SO_MARK 打不上必须让探测失败：否则探测可能走隧道，拿到的不是本机公网 IP。
+   * no_mark_shim.c 平时把 EPERM 伪装成成功；这里让它保留真实失败。 */
+  {
+    char  url[64];
+    char  ip[64] = {0};
+    int   port   = 0;
+    pid_t server = fake_http_start("1.2.3.4\n", 0, &port, NULL);
+
+    if (server <= 0) {
+      printf("  FAIL: cannot start the fake http server\n");
+      failures++;
+    } else {
+      snprintf(url, sizeof(url), "http://127.0.0.1:%d/", port);
+      setenv("TUMGRD_TEST_SO_MARK_FAIL", "1", 1);
+      if (detect_public_ip(url, "ipv4", ip, sizeof(ip)) == 0) {
+        printf("  FAIL: probe must fail when SO_MARK cannot be set\n");
+        failures++;
+      }
+      unsetenv("TUMGRD_TEST_SO_MARK_FAIL");
+      fake_http_stop(server);
+    }
   }
 
   printf("%s (%d failure(s))\n", failures ? "FAILED" : "ok", failures);
