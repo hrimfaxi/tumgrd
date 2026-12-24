@@ -177,9 +177,21 @@ int main(int argc, char **argv) {
   try2(uloop_init(), "[main] uloop_init failed");
   set_ipdetect_fwmark(ctx.cfg.fwmark);
 
-  signal(SIGINT, signal_handler);
-  signal(SIGTERM, signal_handler);
-  signal(SIGPIPE, SIG_IGN);
+  {
+    struct sigaction sa;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signal_handler;
+    sigemptyset(&sa.sa_mask);
+    /* 和 watchdog 一样显式 sa_flags = 0：musl 的 signal() 会设 SA_RESTART，
+     * 阻塞在子进程管道/waitpid 时 SIGTERM 会被重启，关机要等到 deadline */
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    sa.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &sa, NULL);
+  }
 
   /* 子进程看门狗：防止 tuctl_client/ktuctl 卡住把单线程 daemon 永久冻死 */
   tumgrd_runner_install_watchdog();

@@ -47,6 +47,11 @@ int main(void) {
   REJECT("http://host:0/");
   REJECT("http://");
   REJECT("host:99999/");
+  /* 控制字符：CRLF 会注入 HTTP 头或日志行 */
+  REJECT("http://host/a\r\nX: 1");
+  REJECT("http://host/a\nX: 1");
+  REJECT("http://host\x01/a");
+  REJECT("http://host/\x7f");
 
   printf("%s (%d failure(s))\n", failures ? "FAILED" : "ok", failures);
   return failures ? 1 : 0;

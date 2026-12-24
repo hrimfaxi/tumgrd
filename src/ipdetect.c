@@ -455,6 +455,18 @@ static int parse_url_host_path(const char *url, char *host, size_t host_size, in
   if (!url || url[0] == '\0')
     return -1;
 
+  /* 拒绝控制字符：CRLF 会被原样嵌进 HTTP 请求或日志，能注入头行、伪造日志 */
+  {
+    const unsigned char *q;
+
+    for (q = (const unsigned char *) url; *q; q++) {
+      if (*q < 0x20 || *q == 0x7f) {
+        log_error("[ipdetect] control character in URL");
+        return -1;
+      }
+    }
+  }
+
   /* 检查 scheme：仅支持 http；https 或其它显式 scheme 一律拒绝 */
   if (!has_url_scheme(url)) {
     /* 无 scheme 的裸主机名按 http 处理，兼容存量 ip.3322.net 配置 */
@@ -555,7 +567,7 @@ int ipdetect_check_url(const char *url) {
 
 /**
  * 内部 HTTP GET 请求，打上 SO_MARK=2 绕过 xtp-rs。
- * 只支持 HTTP/1.0，端口由参数指定。
+ * 只支持 HTTP/1.1（Connection: close），端口由参数指定。
  * 会遍历解析结果里的地址重试连接。
  * 读取响应直到 EOF 或缓冲区满，自动跳过 HTTP 头部，只保留 body。
  */

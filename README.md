@@ -432,7 +432,7 @@ tumgr dump
 
 - `status`: Table format status;
 - `status -json`: JSON format status;
-- `dump`: Output raw node JSON data.
+- `dump`: Output raw node JSON data (same payload as `status -json`).
 
 ## ubus API
 
@@ -456,7 +456,7 @@ ubus call tumgrd status
 | `deregister` | Delete a node and clean up remote and local tunnel configurations. |
 | `refresh` | Manually refresh specified or all nodes. |
 | `status` | Get node status list. |
-| `dump` | Get complete raw node data. |
+| `dump` | Alias of `status`; returns the same node list. |
 
 ### `register`
 
@@ -551,7 +551,7 @@ ubus call tumgrd refresh '{
 
 Parameter rules:
 
-- Use `all: true` to refresh all nodes;
+- Use `all: true` to start a background refresh of all nodes (returns immediately with `"status": "started"`; poll `status` for results);
 - Or specify `uid`, `server_host`, `server_port`, `ip_version` to refresh a single node;
 - `force: true` ignores whether IP has changed and forces configuration reapplication;
 - Non-forced refresh only processes nodes where IP has changed or current state is `error`.
@@ -563,7 +563,7 @@ ubus call tumgrd status
 ubus call tumgrd dump
 ```
 
-Both return node lists; `dump` is more suitable for programmatic reading and troubleshooting.
+Both return the same node list; `dump` exists as an alias of `status`.
 
 > Note: Response content may contain `psk` and XOR keys in plaintext. Please restrict ubus call permissions.
 

@@ -9,6 +9,7 @@ tumgrd exposes a ubus object named `tumgrd` with the following methods:
 - `deregister` - Remove a tunnel node
 - `refresh` - Force reconciliation of tunnel nodes
 - `status` - Get status of all registered nodes
+- `dump` - Alias of `status` (returns the same node list)
 
 ## Authentication and Authorization
 
@@ -117,7 +118,10 @@ ubus call tumgrd register '{
 **Notes:**
 - If a node with the same `uid`, `server_host`, `server_port`, and `ip_version` exists, it will be updated
 - If XOR is enabled in daemon configuration and this is a new node, a random XOR key will be generated
-- The node will be immediately reconciled after registration
+- The node will be immediately reconciled after registration, and the call waits
+  for that reconcile to finish (synchronous). With a hung tunnel server or
+  helper this can block for up to ~105 s (probe timeout plus the 90 s subprocess
+  deadline)
 - If reconciliation fails, the node is still stored in the database for later retry
 
 ### deregister
@@ -210,7 +214,7 @@ Force reconciliation of tunnel nodes.
 **Response:**
 ```json
 {
-    "status": "ok|partial_error|error|not_found",
+    "status": "started|ok|error|not_found",
     "scope": "all|one",
     "force": true|false,
     "note": "string (optional)",
@@ -233,8 +237,14 @@ ubus call tumgrd refresh '{
 ```
 
 **Notes:**
-- When `all` is true, `uid`, `server_host`, and `server_port` are ignored
-- When `all` is false, `uid`, `server_host`, and `server_port` are required
+- When `all` is true, reconciliation runs asynchronously in the background:
+  the call returns immediately with `"status": "started"` (or queues a forced
+  round if one is already running). Poll `status` to observe results per node.
+  `uid`, `server_host`, and `server_port` are ignored.
+- When `all` is false, reconciliation runs synchronously and returns its result;
+  `uid`, `server_host`, and `server_port` are required
+- `all` refreshes no longer return `partial_error`; failures are logged and
+  reflected in node `status`/`node_status`
 - `force=true` applies configuration even if the IP hasn't changed
 - `force=false` only applies if IP changed or node was in error state
 
@@ -330,7 +340,7 @@ Error responses include a `status` field with additional details:
 - `"error"` - General error
 - `"not_found"` - Requested node not found
 - `"stored_but_apply_failed"` - Node saved but reconciliation failed
-- `"partial_error"` - Some operations failed during bulk refresh
+- `"started"` - Bulk refresh was scheduled asynchronously (poll `status`)
 
 ## Events
 

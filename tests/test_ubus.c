@@ -285,10 +285,13 @@ int main(void) {
   blob_buf_init(&m, 0);
   blobmsg_add_u8(&m, "all", 1);
   CHECK(call_method(&ctx, "refresh", m.head) == UBUS_STATUS_OK);
-  CHECK(reply_status_is("partial_error")); /* u2 还在，探测必失败 */
+  CHECK(reply_status_is("started")); /* 异步轮，立即返回 */
   CHECK(fake_reply_string("scope") && strcmp(fake_reply_string("scope"), "all") == 0);
   CHECK(!fake_reply_bool("force"));
   blob_buf_free(&m);
+  /* 清掉异步轮，避免影响后续用例 */
+  tumgrd_reconcile_round_free(&ctx.async_round);
+  ctx.async_round_active = false;
 
   msg_key(&m, "u2", "ipv4");
   blobmsg_add_u8(&m, "force", 1);

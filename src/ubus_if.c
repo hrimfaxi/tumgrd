@@ -30,6 +30,8 @@ static int get_normalized_ip_version(struct blob_attr *attr, char *out, size_t o
 
 #define TUMGRD_STARTUP_RECONCILE_DELAY_MS 3000
 
+static void async_reconcile_start(struct tumgrd_ctx *ctx, bool force);
+
 static bool blobmsg_get_bool_default(struct blob_attr *attr, bool defval) {
   if (!attr) {
     return defval;
@@ -394,9 +396,11 @@ static int handle_refresh(struct ubus_context *ctx, struct ubus_object *obj, str
   blob_buf_init(&b, 0);
 
   if (is_all) {
-    err = tumgrd_reconcile_all(&tctx->db, &tctx->cfg, is_force);
+    /* 改走异步分批轮：立即返回，调用方用 status 观察各节点结果，
+     * 不再让一个卡住的隧道服务器把整个管理面冻住 */
+    async_reconcile_start(tctx, is_force);
 
-    blobmsg_add_string(&b, "status", err == 0 ? "ok" : "partial_error");
+    blobmsg_add_string(&b, "status", "started");
     blobmsg_add_string(&b, "scope", "all");
     blobmsg_add_u8(&b, "force", is_force ? 1 : 0);
 
@@ -547,7 +551,7 @@ int tumgrd_ubus_init(struct tumgrd_ctx *ctx) {
   ctx->net_event_handler.cb = net_event_cb;
   err                       = ubus_register_event_handler(ctx->ubus, &ctx->net_event_handler, "network.interface");
   if (err != 0) {
-    log_warn("ubus_register_event_handler failed: %d", err);
+    log_warn("ubus_register_event_handler failed: %d (will retry)", err);
   } else {
     ctx->net_event_registered = true;
   }
@@ -717,9 +721,20 @@ static void wan_event_timer_cb(struct uloop_timeout *t) {
   async_reconcile_start(ctx, true);
 }
 
+static void ensure_net_event_registered(struct tumgrd_ctx *ctx) {
+  if (ctx->net_event_registered || !ctx->ubus) {
+    return;
+  }
+  if (ubus_register_event_handler(ctx->ubus, &ctx->net_event_handler, "network.interface") == 0) {
+    ctx->net_event_registered = true;
+    log_info("[ubus] registered network.interface event handler");
+  }
+}
+
 static void periodic_reconcile_timer_cb(struct uloop_timeout *t) {
   struct tumgrd_ctx *ctx = container_of(t, struct tumgrd_ctx, periodic_reconcile_timer);
 
+  ensure_net_event_registered(ctx);
   async_reconcile_start(ctx, false);
   uloop_timeout_set(&ctx->periodic_reconcile_timer, ctx->cfg.interval_sec * 1000);
 }

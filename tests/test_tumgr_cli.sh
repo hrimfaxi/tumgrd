@@ -75,6 +75,14 @@ if grep -q "$(printf '\t')" "$TUMGRD_FAKE_ARGS"; then
   fail "载荷里不应出现裸 tab"
 fi
 
+echo "tumgr cli: leading-zero integer arguments are rejected"
+
+if "$tumgr" register -uid u1 -server-host h1 -server-port 007 -client-port 1443 -psk p >/dev/null 2>&1; then
+  fail "server-port 007 应被拒绝"
+fi
+"$tumgr" register -uid u1 -server-host h1 -server-port 0 -client-port 1443 -psk p >/dev/null 2>&1 ||
+  fail "server-port 0 应通过语法校验（交给守护进程做范围校验）"
+
 if [ "$failures" -eq 0 ]; then
   echo "ok (0 failure(s))"
   exit 0
